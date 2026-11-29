@@ -2800,6 +2800,30 @@ pub(crate) fn type_ids(
     if of_form.is_empty() { of_tag } else { of_form }
 }
 
+/// The type the conformance pass reads a structure in, from the path from
+/// its record down to it: each structure's tag, and whether its payload is
+/// a pointer. The record's type, then each substructure's, picked under
+/// the one before as the pass picks it ([`pick`]): where the reader's row
+/// stands for several types of one tag (the event row for an individual's
+/// `NCHI` and a family's), the path tells which one the structure is.
+/// `None` when a structure of the path has no type of the version (an
+/// extension, a misplaced tag, a record type the version does not define).
+pub(crate) fn path_type<'t>(
+    version: GedcomVersion,
+    mut path: impl Iterator<Item = (&'t str, bool)>,
+) -> Option<StructId> {
+    let rules = version.rules();
+    let (record, _) = path.next()?;
+    let mut ty = rules.spec.record(record)?;
+    for (tag, pointer) in path {
+        match pick(rules, ty, tag, pointer) {
+            Pick::Type(sub) => ty = sub,
+            _ => return None,
+        }
+    }
+    Some(ty)
+}
+
 /// Whether the conformance repair writes the standard substructure `tag` of
 /// a structure of one of the types `sups` as an extension `_TAG`: when some
 /// type of `sups` has `tag` and lacks a required substructure nothing can

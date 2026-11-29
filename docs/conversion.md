@@ -3,7 +3,7 @@ type: "Feature Reference"
 title: "Conversion"
 description: "How a dataset is converted between GEDCOM 5.5.1 and 7.x, as the FamilySearch migration guide says, when it is written or on demand."
 tags: [oxidged, conversion, gedcom-7]
-generated: { by: human:maintainer, at: 2026-10-17T22:12:42Z }
+generated: { by: human:maintainer, at: 2026-11-29T12:50:54Z }
 ---
 
 # Conversion
@@ -44,7 +44,10 @@ all of these hold: its value is none, or a pointer that the standard `TAG`
 takes (a text value is kept); it has no extension substructure; it stands
 directly under a structure whose typed field takes `TAG`; and the version
 does not permit `TAG` there in the form its value selects, or permits it but
-`TAG` lacks a required part nothing can stand for. The header, a structure
+`TAG` lacks a required part nothing can stand for. "There" is the type the
+structure's place in its record makes it, as the conformance repair judges
+it: an individual's `NCHI`, `RESI`, `FACT` or `EVEN`, whose typed field is
+shared with a family's, does not permit `HUSB` where a family's does. The header, a structure
 with a text value and a structure with an extension substructure are read as
 written. Written back, the dataset repairs to the same extensions in the
 version it was written to, byte for byte, and to the standard tags in 7.x.
@@ -58,11 +61,13 @@ The structures read back, by the version the repair is made for:
 | 5.5.1 | `PLAC` | `_MAP` without its `LATI` and `LONG` |
 | 5.5.1 | the object link of `INDI`, `FAM`, `SOUR`, `SUBM` | `_CROP` (no 5.5.1 place) |
 | 5.5.1 | a family event (`HUSB`, `WIFE`) and its `OBJE` | `_HUSB` and `_WIFE` without their `AGE`; `_OBJE` without its `FILE` |
+| 5.5.1 | an individual event or attribute (`BIRT`, `NCHI`) | `_HUSB` and `_WIFE` (no place there) |
 | 5.5.1 | a note | `_SOUR` (no 5.5.1 place) |
 | 5.5.1 | an individual event that does not take `FAMC` (`EVEN`) | `_FAMC` (a pointer to the family) |
 | 7.0, 7.1 | `INDI`, `FAM`, `OBJE`, `SOUR`, `NOTE`, `REPO`, `SUBM`, `SUBN` | `_CHAN` and `_CREA` without their `DATE` |
 | 7.0, 7.1 | `PLAC` | `_MAP` without its `LATI` and `LONG` |
 | 7.0, 7.1 | a family event (`HUSB`, `WIFE`) | `_HUSB` and `_WIFE` without their `AGE` |
+| 7.0, 7.1 | an individual event or attribute (`BIRT`, `NCHI`) | `_HUSB` and `_WIFE` (no place there) |
 | 7.0, 7.1 | an individual event that does not take `FAMC` (`EVEN`) | `_FAMC` (a pointer to the family) |
 
 Only the structures whose value is none or a pointer are listed: a repaired

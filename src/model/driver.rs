@@ -30,7 +30,7 @@
 
 use std::borrow::Cow;
 
-use crate::spec::schema::Kind;
+use crate::spec::schema::{Kind, StructId};
 use crate::tree::{
     Escaping, Flat, FlatPayload, Payload, RawKind, RawNode, RawSpan, STANDARD_TAGS, Structure, Tag,
     TextPiece, Xref, unescape_spans,
@@ -711,17 +711,33 @@ pub(crate) trait RowFields {
 /// its row's fields and the field of each standard tag; `spec`:
 /// the structure types of the reading structure
 /// ([`RowFields::spec_names`]), of which the parent's own tag is the type the
-/// substructure is read in.
+/// substructure is read in; of several of that tag (an individual's `NCHI`
+/// and a family's), the one the parent's place in its record makes it, as
+/// the conformance pass judges it.
+#[inline]
 fn read_tag_of<'a>(
     child: NodeRef<'a>,
     parent: NodeRef<'_>,
-    (fields, lookup): (&[FieldDesc], &Lookup),
+    row: (&[FieldDesc], &Lookup),
     spec: &[&str],
     cx: &ReadCx<'_>,
 ) -> NodeRef<'a> {
     if cx.as_written || (child.tag_id() as usize) < STANDARD_TAGS.len() || spec.is_empty() {
         return child;
     }
+    read_extension_as(child, parent, row, spec, cx.version)
+}
+
+/// [`read_tag_of`] of an extension substructure, out of line: most
+/// substructures are standard.
+#[inline(never)]
+fn read_extension_as<'a>(
+    child: NodeRef<'a>,
+    parent: NodeRef<'_>,
+    (fields, lookup): (&[FieldDesc], &Lookup),
+    spec: &[&str],
+    version: GedcomVersion,
+) -> NodeRef<'a> {
     let Some(std) = child
         .name()
         .strip_prefix('_')
@@ -745,8 +761,7 @@ fn read_tag_of<'a>(
     let nested = child
         .children()
         .any(|c| c.tag_id() as usize >= STANDARD_TAGS.len());
-    let version = cx.version;
-    let types = crate::spec::conform::type_ids(version, spec, parent.name(), parent.is_pointer());
+    let types = parent_types(parent, spec, version);
     let body = if child.is_pointer() {
         crate::spec::conform::ExtBody::Pointer
     } else if child.has_no_payload() {
@@ -762,6 +777,37 @@ fn read_tag_of<'a>(
     } else {
         child
     }
+}
+
+/// The types of `spec` (a row's [`RowFields::spec_names`]) that `parent`,
+/// read in that row, is of: those of its tag in the form its payload
+/// selects ([`crate::spec::conform::type_ids`]), and of several (an
+/// individual's `NCHI` and a family's), the one its place in the record
+/// makes it, which the conformance pass judges its substructures by.
+fn parent_types(parent: NodeRef<'_>, spec: &[&str], version: GedcomVersion) -> Vec<StructId> {
+    let types = crate::spec::conform::type_ids(version, spec, parent.name(), parent.is_pointer());
+    if types.len() > 1
+        && let Some(ty) = read_in_type(parent, version)
+        && types.contains(&ty)
+    {
+        return vec![ty];
+    }
+    types
+}
+
+/// The type the conformance pass reads `node` in, from the structures of
+/// the path from its record down to it ([`crate::spec::conform::path_type`]);
+/// `None` when it has none, or `node` is not below the arena's record.
+fn read_in_type(node: NodeRef<'_>, version: GedcomVersion) -> Option<StructId> {
+    let target = node.index;
+    let mut path = vec![NodeRef::root(node.arena)?];
+    while let Some(&at) = path.last().filter(|at| at.index != target) {
+        path.push(
+            at.children()
+                .find(|c| c.index <= target && target < c.raw.end.max(c.index + 1))?,
+        );
+    }
+    crate::spec::conform::path_type(version, path.iter().map(|n| (n.name(), n.is_pointer())))
 }
 
 /// Reads a structure into its row ([`RowFields`]): its identifier, tag and

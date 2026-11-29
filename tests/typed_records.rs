@@ -9,7 +9,7 @@ use oxidged::model::{
     Adoption, BirthKind, Dataset, EventKind, GedcomForm, NamePieceKind, NameType, OrdinanceKind,
     OrdinanceStatus, Pedigree, RecordRef, Restriction, Sex, Text,
 };
-use oxidged::{GedcomVersion, GedcomWriter};
+use oxidged::{GedcomStreamWriter, GedcomVersion, GedcomWriter, WriterConfig};
 
 fn text(data: &Dataset, t: &Text) -> String {
     t.to_str(data).into_owned()
@@ -951,6 +951,46 @@ fn a_repaired_data_of_a_text_citation_reads_and_writes_as_written() {
         write_as(&Dataset::parse(&written), GedcomVersion::V5_5_1),
         written
     );
+}
+
+/// `data` written as `version` one record at a time.
+fn streamed_as(data: &Dataset, version: GedcomVersion) -> String {
+    let config = WriterConfig {
+        version: Some(version),
+        ..WriterConfig::default()
+    };
+    let mut w = GedcomStreamWriter::for_dataset(Vec::new(), config, data).expect("start");
+    for r in data.records().skip(usize::from(data.header().is_some())) {
+        w.write_record(r).expect("write");
+    }
+    String::from_utf8(w.finish().expect("finish").0).expect("UTF-8")
+}
+
+/// An individual's `NCHI` has no `HUSB`, which a family's has, and the
+/// writer repairs one as `_HUSB`. The reader's event row stands for both
+/// `NCHI`: read back, the `_HUSB` is judged by the type its place in the
+/// record makes its parent, an individual's `NCHI`, as the conformance
+/// pass judges it, and so is read back as the `HUSB` it was. Written
+/// again, in memory or one record at a time, the text is the same (a
+/// fuzzed input once had the streaming writer write the `NOTE` before the
+/// `_HUSB` the second time, and the in-memory writer's debug check fail).
+#[test]
+fn a_repaired_husband_of_an_individual_attribute_reads_and_writes_as_written() {
+    for version in [GedcomVersion::V5_5_1, GedcomVersion::V7_0] {
+        let text = v7("0 @I1@ INDI\n1 NCHI 1\n2 HUSB\n3 AGE 30y\n2 NOTE n\n");
+        let data = Dataset::parse(&text);
+        let written = write_as(&data, version);
+        let fragment = "1 NCHI 1\n2 _HUSB\n3 AGE 30y\n2 NOTE n\n";
+        assert_has(&written, fragment);
+        let back = Dataset::parse(&written);
+        let record = back.find_individual("@I1@").unwrap().into_owned();
+        assert!(record.events[0].detail().husband.is_some());
+        assert_eq!(write_as(&back, version), written);
+
+        let once = streamed_as(&data, version);
+        assert_has(&once, fragment);
+        assert_eq!(streamed_as(&Dataset::parse(&once), version), once);
+    }
 }
 
 /// A record holding both a standard `CHAN` and an extension `_CHAN` (a
