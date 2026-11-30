@@ -40,12 +40,13 @@ use crate::GedcomVersion;
 use crate::spec::conform::{Checked, Rec, conform_records};
 use crate::tree::{Flat, STANDARD_TAGS, Structure, Xref, standard_index, standard_index_const};
 use crate::writer::{
-    Bom, Credentials, GedcomWriter, LineEnding, LineSink, OutputEncoding, Repair, WriteError,
-    XrefIndex,
+    Bom, Credentials, GedcomWriter, LineEnding, LineSink, OutputEncoding, Repair, StreamSurvey,
+    WriteError, XrefIndex,
 };
 
 use super::ExportProfile;
 use super::draft::{Draft, Value};
+use super::export_stream::ExportStream;
 use super::util::{
     child, child_mut, child_text, given_part, has, is, name_value, payload_str, pointer_node,
     retag, set_text, suffix_part, surname_part, text_node,
@@ -608,11 +609,11 @@ impl Exporter {
         self.profile
     }
 
-    fn version(&self) -> GedcomVersion {
+    pub(super) fn version(&self) -> GedcomVersion {
         self.options.version.unwrap_or(self.profile.target.version)
     }
 
-    fn writer(&self) -> GedcomWriter {
+    pub(super) fn writer(&self) -> GedcomWriter {
         let t = &self.profile.target;
         GedcomWriter::new()
             .gedcom_version(self.version())
@@ -1074,7 +1075,7 @@ impl Exporter {
     }
 
     /// The importer's limit on the file's size, first among the limits.
-    fn size_limit(&self, bytes: u64, report: &mut ExportReport) {
+    pub(super) fn size_limit(&self, bytes: u64, report: &mut ExportReport) {
         let t = &self.profile.target;
         if let Some(max) = t.max_bytes
             && bytes > max
@@ -1090,8 +1091,168 @@ impl Exporter {
         }
     }
 
+    /// Whether the records of a dataset of `version` stream: whether
+    /// [`Exporter::survey`] and [`Exporter::stream`] write them record by
+    /// record. They do when the profile writes `version` itself (no
+    /// conversion), no option leaves records out
+    /// ([`ExportOptions::omit_private`], [`ExportOptions::omit_media`]),
+    /// and each fold of the profile changes a record reading that record
+    /// alone and reports what it did of each record: none of the profile's
+    /// folds reads or changes other records (the occupations, names,
+    /// associations, sources and media folds of Geneanet, the record
+    /// moves of Ancestry, the short identifiers of webtrees…) nor needs
+    /// the conformance repair of the whole dataset first.
+    #[must_use]
+    pub fn streams(&self, version: GedcomVersion) -> bool {
+        version == self.version()
+            && !self.options.omit_private
+            && !self.options.omit_media
+            && self.profile.steps.iter().all(|s| s.fold.streams())
+    }
+
+    /// The survey of the records of the dataset whose header `front` has
+    /// ([`Exporter::stream`]): `None` when its records do not stream
+    /// ([`Exporter::streams`]) or `front` has no header, the export then
+    /// written by [`Exporter::write`]. Each record the dataset has but the
+    /// header is then given to [`StreamSurvey::add`], in the order of
+    /// [`Dataset::records`]; surveying a record folds it as the export
+    /// does.
+    #[must_use]
+    pub fn survey(&self, front: &Dataset) -> Option<StreamSurvey> {
+        if !self.streams(front.version()) || front.header().is_none() {
+            return None;
+        }
+        let (mut folder, typed) = super::export_stream::Folder::new(self.clone(), front, false);
+        let config = self.writer().config().clone();
+        Some(StreamSurvey::refolding(
+            &config,
+            &typed,
+            Box::new(move |record| folder.fold(record)),
+        ))
+    }
+
+    /// Starts writing for the importer to `writer` the records `survey`
+    /// looked at ([`Exporter::survey`], given the same `front`): writes
+    /// the header of `front`, folded. The records follow, given to
+    /// [`ExportStream::write_record`] in the order the survey was given
+    /// them; [`ExportStream::finish`] writes the trailer. The bytes and
+    /// the report are those [`Exporter::write`] gives of the dataset; the
+    /// memory, that of one record and of the survey
+    /// ([`GedcomStreamWriter`](crate::GedcomStreamWriter)).
+    ///
+    /// # Errors
+    ///
+    /// As [`Exporter::write`]; [`WriteError::Io`] of the kind
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) when `survey` is not
+    /// one this exporter made for `front`.
+    pub fn stream<W: io::Write>(
+        &self,
+        writer: W,
+        front: &Dataset,
+        survey: StreamSurvey,
+    ) -> Result<ExportStream<W>, WriteError> {
+        let made = self.survey_fits(front, &survey);
+        if !made {
+            return Err(WriteError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a survey this exporter made of the records of this dataset streams",
+            )));
+        }
+        ExportStream::start(self, writer, front, survey)
+    }
+
+    /// Whether `survey` is one [`Exporter::survey`] makes of `front`.
+    fn survey_fits(&self, front: &Dataset, survey: &StreamSurvey) -> bool {
+        self.streams(front.version())
+            && front.header().is_some()
+            && survey.refolds()
+            && survey.config() == self.writer().config()
+    }
+
+    /// The folds of a streamed export of the record `r` ([`Exporter::stream`]),
+    /// made as the whole export makes them of it, what they did kept in
+    /// `folds`: the header's (`head`, `read` being the source the dataset
+    /// was read from) or another record's.
+    pub(super) fn fold_alone(
+        &self,
+        r: &mut Draft<'_>,
+        head: bool,
+        read: Option<&str>,
+        folds: &mut StreamFolds,
+    ) {
+        let mut cx = Cx {
+            v7: self.version().is_v7(),
+            report: ExportReport::default(),
+            options: &self.options,
+            target: &self.profile.target,
+            next_xref: 0,
+            place_style: None,
+            seq: 0,
+            next_seq: 1,
+            tags: None,
+            alone: false,
+            places: None,
+        };
+        let one = std::slice::from_mut(r);
+        let program = head && own_source(one, &mut cx, read);
+        if self.options.credentials == Credentials::LeftOut {
+            omit_credentials(one, &mut cx);
+        }
+        folds.before.append(&mut cx.report.folds);
+        if self.options.omit_change_dates {
+            folds.change_dates += drop_change_dates(one);
+        }
+        // The steps in the order they run: the folds, then the notes.
+        let steps = self.profile.steps.iter();
+        let ordered = steps
+            .clone()
+            .filter(|s| step_round(s) == 0)
+            .chain(steps.filter(|s| step_round(s) == 2));
+        folds.steps.resize_with(self.profile.steps.len(), Vec::new);
+        for (step, made) in ordered.zip(folds.steps.iter_mut()) {
+            run_on(step, one, 0..1, &mut cx, &mut Shared::default());
+            made.append(&mut cx.report.folds);
+        }
+        folds.media += rewrite_media_paths(one, &cx, &mut [false]);
+        if program {
+            name_the_crate(one, cx.v7);
+        }
+        debug_assert!(cx.report.limits.is_empty() && cx.report.repairs.is_empty());
+    }
+
+    /// The folds a streamed export made, in the order the whole export
+    /// reports them.
+    pub(super) fn stream_folds(&self, folds: StreamFolds) -> Vec<Fold> {
+        let mut cx = Cx {
+            v7: self.version().is_v7(),
+            report: ExportReport::default(),
+            options: &self.options,
+            target: &self.profile.target,
+            next_xref: 0,
+            place_style: None,
+            seq: 0,
+            next_seq: 1,
+            tags: None,
+            alone: false,
+            places: None,
+        };
+        let StreamFolds {
+            before,
+            change_dates,
+            steps,
+            media,
+        } = folds;
+        cx.report.folds = before;
+        change_dates_fold(change_dates, &mut cx);
+        for mut made in steps {
+            cx.report.folds.append(&mut made);
+        }
+        media_fold(media, &mut cx);
+        cx.report.folds
+    }
+
     /// The importer's limits on the records, found record after record.
-    fn limits(&self) -> Limits<'static> {
+    pub(super) fn limits(&self) -> Limits<'static> {
         Limits::new(&self.profile.target)
     }
 }
@@ -1176,7 +1337,7 @@ impl<'a> Limits<'a> {
         }
     }
 
-    fn record(&mut self, r: &Draft<'_>) {
+    pub(super) fn record(&mut self, r: &Draft<'_>) {
         let (indi, fam) = (is(r, "INDI"), is(r, "FAM"));
         let names = r
             .substructures
@@ -1269,13 +1430,15 @@ fn drafts(data: &Dataset) -> Vec<Draft<'_>> {
 }
 
 /// The `records` of `data`, as [`drafts`] gives them.
-fn drafts_of<'d>(
+pub(super) fn drafts_of<'d>(
     data: &'d Dataset,
     records: impl Iterator<Item = RecordRef<'d>>,
 ) -> Vec<Draft<'d>> {
     let cx = WriteCx::of(data, data.version(), false);
     let mut flat = Flat::default();
-    let mut out = Vec::with_capacity(data.record_count() + 1);
+    // Room for the records given (a streamed export gives one of a
+    // dataset of many) and the trailer.
+    let mut out = Vec::with_capacity(records.size_hint().0.min(data.record_count()) + 1);
     for r in records {
         let draft = if matches!(r, RecordRef::Header(_)) {
             // The header writes itself owned.
@@ -1295,10 +1458,25 @@ thread_local! {
     static DIRECT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What the folds of a streamed export did, record by record
+/// ([`Exporter::fold_alone`]).
+#[derive(Default)]
+pub(super) struct StreamFolds {
+    /// The folds made before the steps: the header's source, the
+    /// credentials left out.
+    before: Vec<Fold>,
+    /// The change dates left out.
+    change_dates: usize,
+    /// The folds of each step, in the order the steps run.
+    steps: Vec<Vec<Fold>>,
+    /// The media paths rewritten.
+    media: usize,
+}
+
 /// Counts the bytes written.
-struct Counter<W> {
-    inner: W,
-    bytes: u64,
+pub(super) struct Counter<W> {
+    pub(super) inner: W,
+    pub(super) bytes: u64,
 }
 
 impl<W: io::Write> io::Write for Counter<W> {
@@ -1575,6 +1753,17 @@ enum Reads {
 }
 
 impl Op {
+    /// Whether an export streamed record by record makes the fold
+    /// ([`Exporter::streams`]): it changes a record reading that record
+    /// alone, reports a fold of each record it changes as it changes it,
+    /// and needs no conformance repair of the records first.
+    fn streams(&self) -> bool {
+        matches!(
+            self,
+            Op::AddressesAsNotes | Op::AddressesInPlace | Op::EscapedNotes | Op::PlainNotes
+        )
+    }
+
     fn reach(&self) -> Reach {
         match self {
             Op::AsEven(_)
@@ -5255,11 +5444,22 @@ fn drop_tag(s: &mut Draft<'_>, tag: &str, n: &mut usize) {
 }
 
 fn omit_change_dates(records: &mut [Draft<'_>], cx: &mut Cx<'_>) {
-    const ROWS: &[&str] = &["EXC-068"];
+    let n = drop_change_dates(records);
+    change_dates_fold(n, cx);
+}
+
+/// Leaves out the change dates of `records`: how many.
+fn drop_change_dates(records: &mut [Draft<'_>]) -> usize {
     let mut n = 0;
     for r in records.iter_mut() {
         drop_tag(r, "CHAN", &mut n);
     }
+    n
+}
+
+/// Reports `n` change dates left out.
+fn change_dates_fold(n: usize, cx: &mut Cx<'_>) {
+    const ROWS: &[&str] = &["EXC-068"];
     if n > 0 {
         cx.fold(
             ROWS,
@@ -5273,9 +5473,16 @@ fn omit_change_dates(records: &mut [Draft<'_>], cx: &mut Cx<'_>) {
 
 /// Media paths in the target's form.
 fn media_paths(records: &mut [Draft<'_>], cx: &mut Cx<'_>, touched: &mut [bool]) {
+    let n = rewrite_media_paths(records, cx, touched);
+    media_fold(n, cx);
+}
+
+/// Media paths of `records` in the target's form, marking the records
+/// changed in `touched`: how many changed.
+fn rewrite_media_paths(records: &mut [Draft<'_>], cx: &Cx<'_>, touched: &mut [bool]) -> usize {
     let style = cx.target.media;
     if style == MediaPaths::Keep {
-        return;
+        return 0;
     }
     let root = cx.options.media_root.clone().map(|r| r.replace('\\', "/"));
     let mut n = 0;
@@ -5316,6 +5523,11 @@ fn media_paths(records: &mut [Draft<'_>], cx: &mut Cx<'_>, touched: &mut [bool])
         });
         *t |= n != before;
     }
+    n
+}
+
+/// Reports `n` media paths rewritten.
+fn media_fold(n: usize, cx: &mut Cx<'_>) {
     if n > 0 {
         let rows = cx.target.rows;
         cx.fold(

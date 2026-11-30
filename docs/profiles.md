@@ -3,7 +3,7 @@ type: "Feature Reference"
 title: "Producer Profiles"
 description: "How oxidged detects the program that wrote a file, reads its conventions without loss, and exports files shaped for an importer."
 tags: [oxidged, profiles, interpretation, export]
-generated: { by: human:maintainer, at: 2026-10-17T11:42:19Z }
+generated: { by: human:maintainer, at: 2026-11-30T16:32:26Z }
 ---
 
 # Producer Profiles
@@ -134,6 +134,18 @@ importer limit the output exceeds (`limits`) and the writer's repairs.
 | `media_root` | The folder media paths are made relative to |
 | `credentials` | Whether the credentials a file may hold are written (left out by default, reported as a lossy fold) |
 | `source` | Which system `HEAD.SOUR` names (`HeadSource`) |
+
+An export whose folds each change a record reading that record alone is
+also written record by record, in bounded memory, with the same bytes and
+report (`Exporter::streams`, `Exporter::survey`, `Exporter::stream`; see
+[Streaming](streaming.md)): the exports of `generic-551`, `geni`,
+`familysearch`, `geneatique` and `wikitree` for 5.5.1 records, and of
+`generic-70` and `macfamilytree` for 7.0 records, unless `omit_private`
+or `omit_media` is set. The others fold across records (persons named in
+an association, sources and media written inline, records added or moved,
+identifiers shortened, the preferred photo of several) or after the
+conformance repair of the whole dataset, and are written from the whole
+dataset.
 
 `HeadSource::Auto` (the default) names the program when it set the
 dataset's `HEAD.SOUR` (the dataset was not read from a file, or the program

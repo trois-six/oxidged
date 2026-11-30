@@ -1041,7 +1041,14 @@ pub struct StreamSurvey {
     fresh: Vec<(Box<str>, usize, Option<StructId>)>,
     /// The records surveyed.
     records: u64,
+    /// What a record given is surveyed as: itself, or what an export
+    /// writes of it ([`StreamSurvey::refolding`]).
+    refold: Option<Refold>,
 }
+
+/// What an export writes of a record, read back as the records of a
+/// dataset ([`crate::profile::Exporter::survey`]).
+pub(crate) type Refold = Box<dyn FnMut(RecordRef<'_>) -> Dataset>;
 
 /// A record whose identifier the writer renames ([`StreamSurvey`]).
 struct Irregular {
@@ -1094,11 +1101,31 @@ impl StreamSurvey {
             known: BTreeSet::new(),
             fresh: Vec::new(),
             records: 0,
+            refold: None,
         };
         if let Some(h) = front.header_ref() {
             this.note_pointers(RecordRef::Header(h));
         }
         this
+    }
+
+    /// [`StreamSurvey::new`] of records that `refold` rewrites before they
+    /// are surveyed, as an export rewrites them before it writes them.
+    pub(crate) fn refolding(config: &WriterConfig, front: &Dataset, refold: Refold) -> Self {
+        let mut this = Self::new(config, front);
+        this.refold = Some(refold);
+        this
+    }
+
+    /// Whether the survey rewrites the records it is given
+    /// ([`StreamSurvey::refolding`]).
+    pub(crate) fn refolds(&self) -> bool {
+        self.refold.is_some()
+    }
+
+    /// The configuration the records are written with.
+    pub(crate) fn config(&self) -> &WriterConfig {
+        &self.config
     }
 
     /// Notes the identifiers `record`'s pointers hold.
@@ -1115,6 +1142,19 @@ impl StreamSurvey {
 
     /// Looks at `record`, the next the writer is to write.
     pub fn add(&mut self, record: RecordRef<'_>) {
+        if let Some(mut refold) = self.refold.take() {
+            let folded = refold(record);
+            for r in folded.records() {
+                self.look(r);
+            }
+            self.refold = Some(refold);
+            return;
+        }
+        self.look(record);
+    }
+
+    /// [`StreamSurvey::add`] of a record as it is written.
+    fn look(&mut self, record: RecordRef<'_>) {
         self.records += 1;
         let rank = self.records;
         self.note_pointers(record);

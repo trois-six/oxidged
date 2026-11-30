@@ -1,7 +1,7 @@
 ---
 type: "Feature Reference"
 title: "Streaming"
-description: "Reading and writing one record at a time in bounded memory: the stream parser, the visitor, the stream writer and its survey."
+description: "Reading and writing one record at a time in bounded memory: the stream parser, the visitor, the stream writer and its survey, and exports written record by record."
 tags: [oxidged, streaming, visitor]
 generated: { by: human:maintainer, at: 2026-11-30T16:29:45Z }
 ---
@@ -9,7 +9,7 @@ generated: { by: human:maintainer, at: 2026-11-30T16:29:45Z }
 # Streaming
 
 > Part of the [oxidged documentation](index.md).
-> See also: [Reading](reading.md) · [Writing](writing.md)
+> See also: [Reading](reading.md) · [Writing](writing.md) · [Producer Profiles](profiles.md)
 
 ```rust,no_run
 use oxidged::model::RecordRef;
@@ -155,6 +155,80 @@ is written in 7.x is written without that interpretation; and when
 its header needs a repair, a 5.5.1 record is over 32K) and a repair takes
 out the only pointer holding an identifier, the identifiers it then
 makes may be that one, which the streaming writer leaves alone.
+
+## Exports written record by record
+
+`profile::Exporter` writes an export for an importer record by record too,
+when the folds of its profile change each record reading that record
+alone ([Producer Profiles](profiles.md)): `Exporter::streams(version)`
+says whether records of `version` stream, `Exporter::survey` gives the
+survey (`None` when they do not: the caller then writes the dataset with
+`Exporter::write`), and `Exporter::stream` the `ExportStream` that
+writes them, with the bytes and the `ExportReport` of `Exporter::write`:
+
+```rust
+use oxidged::profile::Exporter;
+use oxidged::Dataset;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let data = Dataset::parse(
+    "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I1@ INDI\n1 NAME Ann /Example/\n0 TRLR\n",
+);
+let exporter = Exporter::named("generic-551").unwrap();
+let records = || data.records().skip(1);
+if let Some(mut survey) = exporter.survey(&data) {
+    records().for_each(|r| survey.add(r));
+    let mut stream = exporter.stream(Vec::new(), &data, survey)?;
+    for record in records() {
+        stream.write_record(record)?;
+    }
+    let (bytes, report) = stream.finish()?;
+    assert!(report.is_lossless());
+    assert!(String::from_utf8(bytes)?.ends_with("0 TRLR\n"));
+} else {
+    let report = exporter.write(Vec::new(), &data)?;
+    # let _ = report;
+}
+# Ok(())
+# }
+```
+
+Each record is folded as the whole export folds it, written as the text
+the export reads back, at the same lines, and read back alone; the
+survey looks at the records so folded. The importer's limits (individuals,
+depth, names, children, size) are counted as the records pass. The
+records stream for the profiles `generic-551`, `geni`, `familysearch`,
+`geneatique` and `wikitree` (5.5.1 records) and `generic-70` and
+`macfamilytree` (7.0 records), unless the options leave records out
+(`omit_private`, `omit_media`); the others read or change other records
+than the one they fold (Geneanet's associations and inline sources and
+media, Ancestry's source records and home person first, webtrees'
+identifiers, the preferred photos of PAF, Heredis, TNG and Reunion…), or
+need the conformance repair of the whole dataset first (the extensions
+written as notes or events).
+
+A `Visitor` receives the records of a stream by their type and says
+whether to go on (`ControlFlow`); `GedcomStreamParser::visit` stops at the
+first break, leaving the rest unread:
+
+```rust
+use std::ops::ControlFlow;
+use oxidged::model::{Individual, View};
+use oxidged::stream::{GedcomStreamParser, StreamedRecord, Visitor};
+
+struct FirstNamed;
+
+impl Visitor for FirstNamed {
+    type Break = String;
+    fn individual(&mut self, i: View<'_, Individual>, _: &StreamedRecord) -> ControlFlow<String> {
+        i.full_name().map_or(ControlFlow::Continue(()), ControlFlow::Break)
+    }
+}
+
+let file: &[u8] = b"0 HEAD\n0 @I1@ INDI\n0 @I2@ INDI\n1 NAME Ann /Example/\n0 TRLR\n";
+let mut parser = GedcomStreamParser::new(file).unwrap();
+assert_eq!(parser.visit(&mut FirstNamed).unwrap(), ControlFlow::Break("Ann Example".into()));
+```
 
 ---
 

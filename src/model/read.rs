@@ -163,10 +163,36 @@ pub(crate) fn read_as_written(text: String) -> Dataset {
     read_segmented(text, SEGMENT_LIMIT, true)
 }
 
+/// [`read_as_written`] of the text of records that follow a header
+/// declaring the version `declared`, their first line being `first_line`
+/// of the text they are part of: what an export written record by record
+/// reads back of each ([`crate::profile::Exporter::stream`]).
+pub(crate) fn read_records_as_written(text: String, declared: &str, first_line: u32) -> Dataset {
+    read_at(
+        text,
+        SEGMENT_LIMIT,
+        true,
+        Some(declared.to_string()),
+        first_line,
+    )
+}
+
 /// [`read_string`], lexing at most `limit` bytes at a time; `as_written`
 /// as [`read_as_written`].
 pub(crate) fn read_segmented(text: String, limit: usize, as_written: bool) -> Dataset {
     let declared = head_version(&text);
+    read_at(text, limit, as_written, declared, 1)
+}
+
+/// [`read_segmented`] of text whose header declares `declared`, its first
+/// line being `first_line`.
+fn read_at(
+    text: String,
+    limit: usize,
+    as_written: bool,
+    declared: Option<String>,
+    first_line: u32,
+) -> Dataset {
     let (version, escaping) = version_of(declared.as_deref());
     let mut data = Dataset::new(version);
     data.declared_version = declared.map(Into::into);
@@ -186,9 +212,9 @@ pub(crate) fn read_segmented(text: String, limit: usize, as_written: bool) -> Da
         let mut cx = ReadCx::new(parts, tables, &mut scratch, version);
         cx.as_written = as_written;
         let mut builder = Builder::new(escaping, 1).with_spans();
-        for (start, end, first_line) in segment_bounds(input, limit) {
+        for (start, end, line) in segment_bounds(input, limit) {
             let part = input.get(start..end).unwrap_or_default();
-            builder.reset(first_line);
+            builder.reset(line.saturating_add(first_line.saturating_sub(1)));
             builder.read_records(part, &mut tags, |b, tags| {
                 let arena = Arena {
                     text: part,

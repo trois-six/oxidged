@@ -85,6 +85,7 @@ mod dsl;
 pub(crate) mod export;
 mod export_data;
 mod export_direct;
+mod export_stream;
 mod import_data;
 pub(crate) mod interpret;
 mod util;
@@ -95,6 +96,7 @@ pub use detect::{Detection, FINGERPRINT_CAP, HeadFields, ProducerVersion, THRESH
 pub use export::{
     ExportOptions, ExportReport, Exporter, Fold, FoldKind, HeadSource, Limit, MediaPaths, Target,
 };
+pub use export_stream::ExportStream;
 pub use interpret::{Action, InterpretReport, Interpretation, Mapping, docs_uri, interpret};
 
 pub(crate) use import_data::GENERIC;

@@ -7,6 +7,8 @@
 //! their facts. Every name and place in the fixtures is fictitious. Set
 //! `BLESS=1` to rewrite the expected outputs after a deliberate change.
 
+mod fictitious;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -1399,4 +1401,180 @@ fn utc_now() -> String {
         rem % 3600 / 60,
         rem % 60
     )
+}
+
+/// The `.ged` files under `dir`, in order.
+fn ged_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ged")) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `data` exported record by record with `exporter`, when its records
+/// stream: surveyed, then written, the header aside.
+fn streamed_export(
+    exporter: &Exporter,
+    data: &Dataset,
+) -> Option<(Vec<u8>, profile::ExportReport)> {
+    let mut survey = exporter.survey(data)?;
+    for r in data.records().skip(1) {
+        survey.add(r);
+    }
+    let mut stream = exporter.stream(Vec::new(), data, survey).unwrap();
+    for r in data.records().skip(1) {
+        stream.write_record(r).unwrap();
+    }
+    Some(stream.finish().unwrap())
+}
+
+/// The profiles whose exports stream, for 5.5.1 and for 7.0 records:
+/// those [`docs/profiles.md`] names.
+#[test]
+fn the_exports_that_stream() {
+    let streaming = |version| -> Vec<&str> {
+        export_profiles()
+            .iter()
+            .filter(|p| Exporter::new(p).streams(version))
+            .map(|p| p.id())
+            .collect()
+    };
+    assert_eq!(
+        streaming(GedcomVersion::V5_5_1),
+        [
+            "generic-551",
+            "geni",
+            "familysearch",
+            "geneatique",
+            "wikitree"
+        ]
+    );
+    assert_eq!(
+        streaming(GedcomVersion::V7_0),
+        ["generic-70", "macfamilytree"]
+    );
+}
+
+/// An export whose folds read or change other records, converts the
+/// records, or leaves records out does not stream: its survey is refused
+/// up front, and a survey that is not its own is refused by the stream.
+#[test]
+fn exports_that_do_not_stream_say_so() {
+    let data = Dataset::parse(
+        "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I1@ INDI\n1 NAME Ann /Example/\n\
+         1 OCCU Weaver\n1 OCCU Miller\n0 TRLR\n",
+    );
+    let geneanet = Exporter::named("geneanet").unwrap();
+    assert!(!geneanet.streams(GedcomVersion::V5_5_1));
+    assert!(geneanet.survey(&data).is_none());
+    // Its dataset path folds the occupations, reading the whole person.
+    let (text, _) = geneanet.write_to_string(&data).unwrap();
+    assert!(text.contains("1 OCCU Weaver, Miller\n"), "{text}");
+    // A 7.0 export of 5.5.1 records converts them.
+    let generic70 = Exporter::named("generic-70").unwrap();
+    assert!(generic70.streams(GedcomVersion::V7_0));
+    assert!(generic70.survey(&data).is_none());
+    // Leaving records out.
+    let private = Exporter::named("generic-551")
+        .unwrap()
+        .options(ExportOptions {
+            omit_private: true,
+            ..ExportOptions::default()
+        });
+    assert!(private.survey(&data).is_none());
+    // No header to fold.
+    let generic = Exporter::named("generic-551").unwrap();
+    assert!(
+        generic
+            .survey(&Dataset::new(GedcomVersion::V5_5_1))
+            .is_none()
+    );
+    // A writer's survey is not an export's.
+    let survey = oxidged::StreamSurvey::new(&oxidged::WriterConfig::default(), &data);
+    let Err(oxidged::WriteError::Io(e)) = generic.stream(Vec::new(), &data, survey) else {
+        panic!("a writer's survey streamed an export");
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+/// Every export that streams writes, record by record, the bytes and the
+/// report its dataset path writes: on the profiles' fixtures and the
+/// crate's, on fictitious datasets (5.5.1 and 7.0) with what a record's
+/// repair or fold may meet, with the options that stream.
+#[test]
+fn streamed_exports_write_what_the_dataset_path_writes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut datasets: Vec<(String, Dataset)> = Vec::new();
+    for path in ged_files(&root.join("tests/fixtures"))
+        .into_iter()
+        .chain(ged_files(&dir().join("fixtures")))
+    {
+        let bytes = std::fs::read(&path).unwrap();
+        datasets.push((path.display().to_string(), Dataset::from_bytes(bytes)));
+    }
+    for seed in 0..30 {
+        for kind in [fictitious::Kind::Dangling, fictitious::Kind::Whole] {
+            let text = fictitious::dataset(seed, kind);
+            let data = Dataset::parse(text.as_str());
+            if !fictitious::relocates(&text) {
+                let v7 = GedcomWriter::new()
+                    .gedcom_version(GedcomVersion::V7_0)
+                    .write_to_string(&data)
+                    .unwrap();
+                datasets.push((format!("seed {seed} {kind:?} 7.0"), Dataset::parse(v7)));
+            }
+            datasets.push((format!("seed {seed} {kind:?}"), data));
+        }
+    }
+    let options = [
+        ExportOptions::default(),
+        ExportOptions {
+            omit_change_dates: true,
+            media_root: Some("C:/photos".into()),
+            source: HeadSource::Library,
+            ..ExportOptions::default()
+        },
+        ExportOptions {
+            credentials: oxidged::Credentials::Written,
+            source: HeadSource::Dataset,
+            ..ExportOptions::default()
+        },
+    ];
+    let mut streamed = 0;
+    let mut failures = Vec::new();
+    for (label, data) in &datasets {
+        for profile in export_profiles() {
+            for options in &options {
+                let exporter = Exporter::new(profile).options(options.clone());
+                let Some((bytes, report)) = streamed_export(&exporter, data) else {
+                    continue;
+                };
+                streamed += 1;
+                let mut whole = Vec::new();
+                let whole_report = exporter.write(&mut whole, data).unwrap();
+                if bytes != whole || report != whole_report {
+                    failures.push(format!(
+                        "{label} for {} with {options:?}: {}\n{whole_report:?}\n---\n{report:?}",
+                        profile.id(),
+                        first_difference(
+                            &String::from_utf8_lossy(&whole),
+                            &String::from_utf8_lossy(&bytes)
+                        )
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert!(streamed > 1000, "{streamed}");
 }
