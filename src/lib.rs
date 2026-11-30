@@ -112,5 +112,5 @@ mod docs {
 
 pub use writer::{
     Bom, Credentials, GedcomStreamWriter, GedcomWriter, LineEnding, OutputEncoding, Repair,
-    RepairKind, RepairPolicy, Unencodable, WriteError, WriteReport, WriterConfig,
+    RepairKind, RepairPolicy, StreamSurvey, Unencodable, WriteError, WriteReport, WriterConfig,
 };

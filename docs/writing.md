@@ -3,7 +3,7 @@ type: "Feature Reference"
 title: "Writing"
 description: "How oxidged writes strictly conformant GEDCOM 5.5.1, 7.0 or 7.1: line rules, the header, the conformance repair, output options and the write report."
 tags: [oxidged, writing, conformance]
-generated: { by: human:maintainer, at: 2026-10-17T20:10:00Z }
+generated: { by: human:maintainer, at: 2026-11-30T16:32:32Z }
 ---
 
 # Writing
@@ -65,7 +65,7 @@ encrypted or a server login) are left out unless
 | Any `io::Write` | `write` (returns the `WriteReport`) |
 | A string | `write_to_string`, `write_to_string_with_report` |
 | A lossless tree, or owned structures | `write_tree`, `write_structures` |
-| One record at a time | `GedcomStreamWriter` ([Streaming](streaming.md)) |
+| One record at a time | `GedcomStreamWriter`; after a `StreamSurvey` of the records, the bytes `write` writes ([Streaming](streaming.md)) |
 
 A `WriteReport` lists every `Repair` (`kind`, `detail`); a `WriteError` is
 an I/O error, a character the output encoding cannot hold (`Unencodable`)

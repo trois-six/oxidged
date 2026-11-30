@@ -164,7 +164,7 @@ use payload::Family;
 pub(crate) use payload::is_simple_date;
 pub(crate) use schema::Schema;
 use sealed::Sealed;
-pub(crate) use validate::is_external_pointer;
+pub(crate) use validate::{is_external_pointer, xref_error};
 
 pub use crate::writer::{Repair, RepairKind};
 pub use conform::conform;

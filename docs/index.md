@@ -14,7 +14,7 @@ okf_version: "0.2"
 * [Editing](editing.md) - Adding, removing, renaming and linking records with their references kept whole: handles, pointer counts and checked edits.
 * [Writing](writing.md) - How oxidged writes strictly conformant GEDCOM 5.5.1, 7.0 or 7.1: line rules, the header, the conformance repair, output options and the write report.
 * [Conversion](conversion.md) - How a dataset is converted between GEDCOM 5.5.1 and 7.x, as the FamilySearch migration guide says, when it is written or on demand.
-* [Streaming](streaming.md) - Reading and writing one record at a time in bounded memory: the stream parser, the visitor and the stream writer.
+* [Streaming](streaming.md) - Reading and writing one record at a time in bounded memory: the stream parser, the visitor, the stream writer and its survey.
 * [GEDZIP](gedzip.md) - Reading and writing GEDZIP archives, a GEDCOM 7.x dataset bundled with its media files, with the gedzip feature.
 * [Validation](validation.md) - The GEDCOM 5.5.1, 7.0 and 7.1 specification tables, the validator that reports every deviation with its line, and the conformance repair.
 * [Dates, Ages and Times](values.md) - The date, age and time grammars of GEDCOM 5.5.1 and 7.0, conversions between versions, and calendar arithmetic with the calendar feature.

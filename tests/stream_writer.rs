@@ -1,13 +1,16 @@
 //! The streaming writer writes what the in-memory writer writes, record by
 //! record, on every fixture where knowing the records to come changes
 //! nothing; elsewhere, only in the ways its documentation lists. Its output
-//! conforms, but for the pointers it cannot check.
+//! conforms, but for the pointers it cannot check. Surveyed first, it
+//! writes the same bytes and reports the same repairs.
+
+mod fictitious;
 
 use oxidged::model::{Header, Individual};
 use oxidged::spec::{DeviationKind, validate_text};
 use oxidged::{
-    Bom, Dataset, GedcomStreamWriter, GedcomVersion, GedcomWriter, RepairKind, RepairPolicy,
-    WriteReport, WriterConfig,
+    Bom, Credentials, Dataset, GedcomStreamWriter, GedcomVersion, GedcomWriter, LineEnding,
+    OutputEncoding, RepairKind, RepairPolicy, StreamSurvey, WriteReport, WriterConfig,
 };
 use std::path::{Path, PathBuf};
 
@@ -562,4 +565,268 @@ fn a_version_kept_aside_is_still_the_declared_one() {
     let text = String::from_utf8(w.finish().unwrap().0).unwrap();
     assert!(!text.contains("0 @M1@ OBJE"), "{text}");
     assert_eq!(text, streamed(&data, config).0);
+}
+
+/// `data` written by the streaming writer after a survey of its records,
+/// in the order the in-memory writer writes them.
+fn surveyed(data: &Dataset, config: &WriterConfig) -> (Vec<u8>, WriteReport) {
+    let skip = usize::from(data.header().is_some());
+    let mut survey = StreamSurvey::new(config, data);
+    for r in data.records().skip(skip) {
+        survey.add(r);
+    }
+    let mut w = GedcomStreamWriter::surveyed(Vec::new(), data, survey).unwrap();
+    for r in data.records().skip(skip) {
+        w.write_record(r).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+/// Whether the surveyed streaming writer writes `data` with `config` as
+/// the in-memory writer does, bytes and report; the difference shown when
+/// it does not.
+fn surveyed_alike(data: &Dataset, config: &WriterConfig, label: &str) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    let report = GedcomWriter::with_config(config.clone())
+        .write(&mut bytes, data)
+        .unwrap();
+    let (stream, stream_report) = surveyed(data, config);
+    if stream == bytes && stream_report == report {
+        return Ok(());
+    }
+    Err(format!(
+        "{label} ({config:?}):\n{}\n---\n{}\n{:?}\n---\n{:?}",
+        String::from_utf8_lossy(&bytes),
+        String::from_utf8_lossy(&stream),
+        report.repairs,
+        stream_report.repairs
+    ))
+}
+
+/// The configurations the surveyed writer is checked with, for `version`.
+fn configs(version: GedcomVersion) -> Vec<WriterConfig> {
+    let plain = WriterConfig {
+        version: Some(version),
+        bom: Bom::Never,
+        ..WriterConfig::default()
+    };
+    vec![
+        WriterConfig {
+            bom: Bom::Always,
+            line_ending: LineEnding::CrLf,
+            output_encoding: OutputEncoding::Ansel,
+            ..plain.clone()
+        },
+        WriterConfig {
+            output_encoding: OutputEncoding::Utf16Le,
+            credentials: Credentials::Written,
+            conversion: oxidged::convert::ConversionOptions::default().keep_obsolete(true),
+            ..plain.clone()
+        },
+        WriterConfig {
+            max_line_length: 80,
+            ..plain.clone()
+        },
+        plain,
+    ]
+}
+
+/// Surveyed, the streaming writer writes every fixture as the in-memory
+/// writer writes it, in every version: the same bytes, the same report.
+#[test]
+fn surveyed_streaming_writes_as_the_in_memory_writer() {
+    let mut files = Vec::new();
+    ged_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"),
+        &mut files,
+    );
+    files.sort();
+    for path in files {
+        let data = Dataset::from_bytes(std::fs::read(&path).unwrap());
+        for version in [
+            GedcomVersion::V5_5_1,
+            GedcomVersion::V7_0,
+            GedcomVersion::V7_1,
+        ] {
+            let config = WriterConfig {
+                version: Some(version),
+                bom: Bom::Never,
+                ..WriterConfig::default()
+            };
+            if let Err(e) = surveyed_alike(&data, &config, &path.display().to_string()) {
+                panic!("{e}");
+            }
+        }
+    }
+}
+
+/// Surveyed, the streaming writer writes fictitious datasets as the
+/// in-memory writer writes them, 5.5.1 and 7.0 alike, in every version
+/// and configuration: the records a conversion to 7.x takes out of others
+/// (inline multimedia links, sources cited in words) after the records of
+/// their type, the notes moved out of 5.5.1 records over 32K after the
+/// other notes, the extension tags of known meaning the records use
+/// declared, the identifiers renamed and given as the whole dataset
+/// says, the pointers to no record repaired.
+#[test]
+fn surveyed_streaming_writes_fictitious_datasets_as_the_in_memory_writer() {
+    use fictitious::Kind;
+    let mut failures = Vec::new();
+    for seed in 0..80 {
+        for kind in [Kind::Dangling, Kind::Whole] {
+            let text = fictitious::dataset(seed, kind);
+            let relocates = fictitious::relocates(&text);
+            let data = Dataset::parse(text.as_str());
+            for version in [
+                GedcomVersion::V5_5_1,
+                GedcomVersion::V7_0,
+                GedcomVersion::V7_1,
+            ] {
+                if relocates && version.is_v7() {
+                    continue;
+                }
+                for config in configs(version) {
+                    let label = format!("seed {seed} {kind:?} as {version}");
+                    failures.extend(surveyed_alike(&data, &config, &label).err());
+                }
+            }
+            if relocates {
+                continue;
+            }
+            // The same records as a 7.0 dataset.
+            let v7 = GedcomWriter::new()
+                .gedcom_version(GedcomVersion::V7_0)
+                .write_to_string(&data)
+                .unwrap();
+            let data = Dataset::parse(v7);
+            for version in [
+                GedcomVersion::V5_5_1,
+                GedcomVersion::V7_0,
+                GedcomVersion::V7_1,
+            ] {
+                for config in configs(version) {
+                    let label = format!("seed {seed} {kind:?} 7.0 as {version}");
+                    failures.extend(surveyed_alike(&data, &config, &label).err());
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// Surveyed, the records a conversion to 7.x takes out of another are
+/// written after the records of their type, the header declares only the
+/// extension tags of known meaning the records use, and identifiers are
+/// renamed as the whole dataset says (the earlier valid one kept).
+#[test]
+fn a_survey_places_the_records_a_conversion_adds() {
+    let data = Dataset::parse(
+        "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 SUBM @U1@\n0 @U1@ SUBM\n1 NAME Ann\n\
+         0 @i1@ INDI\n1 NAME Ann /Example/\n1 OBJE\n2 FILE photo.jpg\n3 FORM jpg\n\
+         1 SOUR A parish register\n0 @I1@ INDI\n1 NAME Bob /Example/\n1 BIRT\n2 PLAC Town\n3 _GOV X1\n\
+         0 @S1@ SOUR\n1 TITL Register\n0 @R1@ REPO\n1 NAME Archive\n0 @M1@ OBJE\n1 FILE a.jpg\n\
+         2 FORM jpg\n0 TRLR\n",
+    );
+    let config = WriterConfig {
+        version: Some(GedcomVersion::V7_0),
+        bom: Bom::Never,
+        ..WriterConfig::default()
+    };
+    let (bytes, report) = surveyed(&data, &config);
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(
+        text,
+        GedcomWriter::with_config(config)
+            .write_to_string(&data)
+            .unwrap()
+    );
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}: {text}"));
+    // One declaration, of the tag used.
+    assert!(text.contains("1 SCHMA\n2 TAG _GOV "), "{text}");
+    assert_eq!(text.matches("2 TAG ").count(), 1, "{text}");
+    // The valid @I1@ keeps its name; the invalid @i1@ takes another.
+    assert!(at("0 @I1_2@ INDI\n1 NAME Ann") < at("0 @I1@ INDI\n1 NAME Bob"));
+    // The source record of the citation in words after the sources, the
+    // multimedia record of the inline link after the multimedia records.
+    assert!(at("0 @S1@ SOUR") < at("0 @S2@ SOUR\n1 NOTE A parish register"));
+    assert!(at("0 @S2@ SOUR") < at("0 @R1@ REPO"));
+    assert!(at("0 @M1@ OBJE") < at("0 @M2@ OBJE\n1 FILE photo.jpg"));
+    assert_eq!(report.repairs.len(), 1, "{report:?}");
+}
+
+/// Surveyed, the notes moved out of a 5.5.1 record over 32K are written
+/// after the other notes, under identifiers no record uses, and their
+/// repairs reported after the others, as the in-memory writer does.
+#[test]
+fn a_survey_places_the_notes_moved_out_of_a_large_record() {
+    let long = "A long note. ".repeat(2800);
+    let data = Dataset::parse(format!(
+        "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 SUBM @U1@\n0 @U1@ SUBM\n1 NAME Ann\n\
+         0 @I1@ INDI\n1 NAME Ann /Example/\n1 NOTE {long}\n0 @I2@ INDI\n1 NAME Bob /Example/\n\
+         1 SEX X\n1 SEX M\n0 @N1@ NOTE A shared note\n0 @S1@ SOUR\n1 TITL Register\n0 TRLR\n"
+    ));
+    let config = WriterConfig {
+        version: Some(GedcomVersion::V5_5_1),
+        ..WriterConfig::default()
+    };
+    let (bytes, report) = surveyed(&data, &config);
+    let mut whole = Vec::new();
+    let whole_report = GedcomWriter::with_config(config)
+        .write(&mut whole, &data)
+        .unwrap();
+    assert_eq!(bytes, whole);
+    assert_eq!(report, whole_report);
+    let text = String::from_utf8(bytes).unwrap();
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}: {text}"));
+    // `@N1@` is a record's: the notes moved out are `@N1_2@`, `@N1_3@`….
+    assert!(at("0 @N1@ NOTE A shared") < at("0 @N1_2@ NOTE A long note."));
+    assert!(at("0 @N1_2@ NOTE A long note.") < at("0 @S1@ SOUR"));
+    assert_eq!(
+        report.repairs.last().map(|r| r.kind),
+        Some(RepairKind::RecordSize),
+        "{report:?}"
+    );
+}
+
+/// A surveyed writer given other records than those surveyed says so when
+/// it finishes.
+#[test]
+fn a_surveyed_writer_wants_the_records_surveyed() {
+    let data = Dataset::parse("0 HEAD\n1 GEDC\n2 VERS 7.0\n0 @I1@ INDI\n0 @I2@ INDI\n0 TRLR\n");
+    let config = WriterConfig::default();
+    let mut survey = StreamSurvey::new(&config, &data);
+    for r in data.records().skip(1) {
+        survey.add(r);
+    }
+    let mut w = GedcomStreamWriter::surveyed(Vec::new(), &data, survey).unwrap();
+    w.write_record(data.records().nth(1).unwrap()).unwrap();
+    let Err(oxidged::WriteError::Io(e)) = w.finish() else {
+        panic!("one record of two written");
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+/// What a surveyed writer cannot do: a structure the 7.x repair relocates
+/// under a `HEAD.SCHMA` declaration (a note under a shared note) is a
+/// plain extension structure, the header being written; the output
+/// conforms all the same.
+#[test]
+fn a_surveyed_writer_does_not_relocate() {
+    let data = Dataset::parse(
+        "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @N1@ NOTE A note\n1 NOTE Under it\n0 TRLR\n",
+    );
+    let config = WriterConfig {
+        version: Some(GedcomVersion::V7_0),
+        bom: Bom::Never,
+        ..WriterConfig::default()
+    };
+    let whole = GedcomWriter::with_config(config.clone())
+        .write_to_string(&data)
+        .unwrap();
+    let (bytes, _) = surveyed(&data, &config);
+    let stream = String::from_utf8(bytes).unwrap();
+    assert!(whole.contains("2 TAG _NOTE "), "{whole}");
+    assert!(!stream.contains("2 TAG _NOTE "), "{stream}");
+    assert!(stream.contains("1 _NOTE Under it\n"), "{stream}");
+    assert!(validate_text(&stream).is_empty(), "{stream}");
 }

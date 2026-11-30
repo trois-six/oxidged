@@ -3,7 +3,7 @@ type: "Benchmark Report"
 title: "Performance"
 description: "Time, throughput and peak memory of oxidged's pipelines, measured against ged_io 0.17.0, and how they are measured and checked."
 tags: [oxidged, performance, benchmarks]
-generated: { by: human:maintainer, at: 2026-10-17T11:42:19Z }
+generated: { by: human:maintainer, at: 2026-11-30T16:32:26Z }
 ---
 
 # Performance
@@ -46,6 +46,15 @@ Large files, wall time (median of 5) and peak resident set (Linux
 | In memory (`GedcomBuilder::build_from_bytes`) | 1.9 GB (23× the input) | 161 MB (1.96×) |
 | Streaming read (`GedcomStreamParser`) | — (UTF-8 only) | 4.5 MB, any encoding |
 | Streaming write (`GedcomStreamParser` into `GedcomStreamWriter`, 147 MB/s) | — | 23 MB |
+
+A surveyed streaming write, which writes the bytes of the in-memory
+writer (`tools/perf`'s `stream-survey`: the file streamed into a
+`StreamSurvey`, then again into the surveyed `GedcomStreamWriter`, in
+GEDCOM 7.0), keeps about 100 bytes for each identifier besides: on the
+100,000 generated individuals (47 MB, 160,000 records) it peaks at 30 MB,
+where the streaming write peaks at 15 MB and the in-memory 7.0 write at
+164 MB, at about half the streaming write's throughput (two reads, and
+the conversion's look at each record twice).
 
 Producer profiles, on the 100,000 generated individuals (47 MB) and the
 two variants `tools/perf generate` writes of them (`ftm`, `paf`), wall time

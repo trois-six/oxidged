@@ -13,7 +13,12 @@
 //!   declaration (7.x) becomes a plain extension structure, the header
 //!   being written already;
 //! - the notes moved out of a 5.5.1 record over 32K go to `NOTE` records
-//!   written right after it, instead of with the other notes.
+//!   that the writer places ([`Outcome::Repaired`]).
+//!
+//! When a survey of the records told the pass the record each identifier
+//! names and the identifiers renamed ([`Known`]), before the first
+//! record, pointers are checked and repaired as the whole pass does: only
+//! the relocations stay apart.
 //!
 //! The records of each type are counted as they come, so that one more
 //! than its type permits becomes an extension record as in the whole
@@ -22,10 +27,12 @@
 //! decides them in the same order.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::clean::Walk;
 use super::cycles::{Found, streamed_pointers};
+use super::direct::IdTypes;
 use super::{Aliases, Conformer, DATASET, Family, StructId, Typing, bump, encoded_len};
 use crate::GedcomVersion;
 use crate::convert::Watch;
@@ -52,6 +59,17 @@ pub(crate) struct Streamed {
     /// The pointers between records kept so far, for the 7.x pointer
     /// rules ([`crate::spec::graph`]).
     graph: Graph,
+    /// What a survey told of the records, when one did.
+    known: Option<Known>,
+}
+
+/// What a survey of the records tells the pass before the first record
+/// ([`crate::StreamSurvey`]).
+pub(crate) struct Known {
+    /// The record each identifier written names, and its type.
+    pub(crate) ids: Rc<IdTypes<'static>>,
+    /// The new identifier of each invalid identifier.
+    pub(crate) renamed: Rc<HashMap<Box<str>, Box<str>>>,
 }
 
 /// A record as [`Streamed::record`] leaves it.
@@ -69,13 +87,16 @@ pub(crate) enum Outcome<'r> {
 
 impl Streamed {
     /// Completes and repairs `head`, the header of records of `version`,
-    /// as the whole pass does, pointing to the record `stub` when it needs
-    /// a submitter: then `stubbed` is set, for the stub to be written.
+    /// as the whole pass does, pointing to the record `submitter` when it
+    /// needs one: then `took` is set (for a stub submitter to be written,
+    /// when no record has that identifier). With `known`, the records'
+    /// pointers are checked as the whole pass checks them.
     pub(crate) fn header(
         version: GedcomVersion,
         head: &mut Structure,
-        stub: &str,
-        stubbed: &mut bool,
+        submitter: &str,
+        took: &mut bool,
+        known: Option<Known>,
     ) -> Self {
         let mut this = Self {
             version,
@@ -84,6 +105,7 @@ impl Streamed {
             repairs: Vec::new(),
             buffers: None,
             graph: Graph::default(),
+            known,
         };
         let mut c = this.conformer();
         if let Some(x) = head.xref.take() {
@@ -97,8 +119,8 @@ impl Streamed {
         let head_ty = c.record_of("HEAD");
         let mut complete = |c: &Conformer<'_>, head: &mut Structure| {
             let submitter = needs_submitter(head, c.rules).then(|| {
-                *stubbed = true;
-                stub.to_string()
+                *took = true;
+                submitter.to_string()
             });
             complete_head(head, c.rules, "UTF-8", submitter);
             if let Some(ty) = head_ty {
@@ -124,9 +146,27 @@ impl Streamed {
         let mut c = Conformer::new(self.version);
         c.order = Some(crate::model::field_order(self.version));
         c.aliases = self.aliases.clone();
-        c.trust = true;
+        match &self.known {
+            Some(known) => {
+                c.ids = Some(Rc::clone(&known.ids) as Rc<IdTypes<'r>>);
+                c.renamed = Rc::clone(&known.renamed);
+            }
+            None => c.trust = true,
+        }
         c.no_declare = true;
         c
+    }
+
+    /// The records the pointers of a record written as lines name, looked
+    /// up as they are written: those the survey told, unless renamed
+    /// identifiers make the check's walk follow them (as
+    /// [`Direct`](super::Direct) does).
+    fn targets<'r>(&self) -> Option<Rc<IdTypes<'r>>> {
+        let known = self.known.as_ref()?;
+        known
+            .renamed
+            .is_empty()
+            .then(|| Rc::clone(&known.ids) as Rc<IdTypes<'r>>)
     }
 
     /// Writes `record` typed and checks it; repairs it when it needs it.
@@ -158,7 +198,7 @@ impl Streamed {
             sink.lend(buffers.lines_mut());
             let mut flat = Flat::default();
             flat.set_typing(Some(typing));
-            flat.set_stream(Some(Stream::with_buffers(c.rules, buffers, None)));
+            flat.set_stream(Some(Stream::with_buffers(c.rules, buffers, self.targets())));
             flat.set_stream_watch(watch.cloned());
             flat.begin_stream(xref);
             record.build(&mut flat);
@@ -303,5 +343,25 @@ impl Streamed {
             return Vec::new();
         }
         c.move_notes(s, ty, size, &mut |_| fresh())
+    }
+}
+
+/// The record types of the version written, as the pass types the records
+/// ([`Conformer::record_type`]): what a survey keeps of each identifier
+/// ([`crate::StreamSurvey`]).
+pub(crate) struct Typer(Conformer<'static>);
+
+impl Typer {
+    /// The types of the records of `version` under the header `head`,
+    /// whose 7.x `HEAD.SCHMA` may document aliases of standard records.
+    pub(crate) fn new(version: GedcomVersion, head: &Structure) -> Self {
+        let mut c = Conformer::new(version);
+        c.aliases = Aliases::of(Some(head), c.schema);
+        Self(c)
+    }
+
+    /// The type of a record tagged `tag`; `None` for an extension record.
+    pub(crate) fn of(&self, tag: &str) -> Option<StructId> {
+        self.0.record_type(tag)
     }
 }

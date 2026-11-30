@@ -14,7 +14,10 @@
 //! `export` (read once, then the `geneanet` export profile's
 //! `write_to_string`, timed), `stream` (`GedcomStreamParser` over the
 //! file), `stream-write` (`GedcomStreamParser` into a
-//! `GedcomStreamWriter`), `tree` (the lossless `Tree`). `run` prints one
+//! `GedcomStreamWriter`), `stream-survey` (the file streamed twice: into a
+//! `StreamSurvey`, then into a surveyed `GedcomStreamWriter` writing
+//! GEDCOM 7.0, as the in-memory writer writes it), `tree` (the lossless
+//! `Tree`). `run` prints one
 //! tab-separated line: the pipeline, the file, the median and minimum time
 //! of `iterations` runs (default 5), the throughput, the peak resident set
 //! (Linux `VmHWM`) and its ratio to the file's size.
@@ -58,7 +61,7 @@ use oxidged::profile::{Exporter, Interpretation};
 use oxidged::tree::Tree;
 use oxidged::{
     GedcomBuilder, GedcomStreamParser, GedcomStreamWriter, GedcomVersion, GedcomWriter,
-    WriterConfig,
+    StreamSurvey, WriterConfig,
 };
 
 /// The peak resident set of this process, in bytes (Linux `VmHWM`); 0
@@ -118,6 +121,39 @@ fn stream(path: &str, write: bool) -> usize {
     n
 }
 
+/// Streams `path` twice: its records into a survey, then into the
+/// surveyed stream writer, in GEDCOM 7.0.
+fn stream_surveyed(path: &str) -> usize {
+    let open = || {
+        let file = BufReader::new(fs::File::open(path).expect("open the file"));
+        GedcomStreamParser::new(file).expect("read the file")
+    };
+    let mut records = open();
+    let Some(head) = records.next().map(|r| r.expect("reads")) else {
+        return 0;
+    };
+    let config = WriterConfig {
+        version: Some(GedcomVersion::V7_0),
+        ..WriterConfig::default()
+    };
+    let mut survey = StreamSurvey::new(&config, head.dataset());
+    for record in records {
+        survey.add(record.expect("reads").record());
+    }
+    let mut records = open().skip(1);
+    let mut writer =
+        GedcomStreamWriter::surveyed(std::io::sink(), head.dataset(), survey).expect("writes");
+    let mut n = 1;
+    for record in records.by_ref() {
+        writer
+            .write_record(record.expect("reads").record())
+            .expect("writes");
+        n += 1;
+    }
+    writer.finish().expect("writes");
+    n
+}
+
 /// One pipeline, `iterations` times: the line `run` prints.
 fn run(pipeline: &str, path: &str, iterations: usize) -> Result<String, String> {
     let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
@@ -166,6 +202,13 @@ fn run(pipeline: &str, path: &str, iterations: usize) -> Result<String, String> 
             for _ in 0..iterations {
                 let t = Instant::now();
                 black_box(stream(path, pipeline == "stream-write"));
+                times.push(t.elapsed().as_secs_f64());
+            }
+        }
+        "stream-survey" => {
+            for _ in 0..iterations {
+                let t = Instant::now();
+                black_box(stream_surveyed(path));
                 times.push(t.elapsed().as_secs_f64());
             }
         }

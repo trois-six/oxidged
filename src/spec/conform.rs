@@ -650,8 +650,10 @@ struct Conformer<'n> {
     /// The same, by the ids of a typed dataset's store, in place of
     /// `xrefs` when its records are written one at a time ([`Direct`]).
     ids: Option<std::rc::Rc<IdTypes<'n>>>,
-    /// The new identifier of each identifier that was invalid.
-    renamed: HashMap<Box<str>, Box<str>>,
+    /// The new identifier of each identifier that was invalid; shared
+    /// with the record by record pass of a surveyed stream
+    /// ([`streamed`]), which makes a conformer per record.
+    renamed: std::rc::Rc<HashMap<Box<str>, Box<str>>>,
     /// Every identifier the records hold, pointers' included, gathered
     /// before the first new identifier is made
     /// ([`Conformer::gather_pointed`]).
@@ -1021,7 +1023,7 @@ impl<'n> Conformer<'n> {
             repairs: Vec::new(),
             xrefs: XrefIndex::default(),
             ids: None,
-            renamed: HashMap::new(),
+            renamed: std::rc::Rc::default(),
             pointed: None,
             schma: Vec::new(),
             path: Vec::new(),
@@ -1550,7 +1552,7 @@ impl<'n> Conformer<'n> {
             let ty = self.record_type(r.tag.as_str());
             let new = self.unique(&new_xref(self.rules, &old), ty);
             if xref_error(&old, self.rules).is_some() && !self.renamed.contains_key(old.as_str()) {
-                self.renamed
+                std::rc::Rc::make_mut(&mut self.renamed)
                     .insert(old.as_str().into(), new.as_str().into());
             }
             self.repair(

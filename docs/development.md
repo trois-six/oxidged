@@ -3,7 +3,7 @@ type: "Development Guide"
 title: "Development"
 description: "Building and checking oxidged: the workspace, the test suites, the conformance corpora, fuzzing, the tools and the CI workflows."
 tags: [oxidged, development, testing, fuzzing, ci]
-generated: { by: human:maintainer, at: 2026-11-24T19:30:00Z }
+generated: { by: human:maintainer, at: 2026-11-30T16:32:37Z }
 ---
 
 # Development
@@ -88,7 +88,8 @@ Every name, place and value in the tests is fictitious.
 
 - `tools/perf`: `generate` writes a generated dataset (plain, or as FTM or
   PAF write it), `run` measures one pipeline, `check` runs every pipeline
-  against the CI's limits ([Performance](performance.md)).
+  but the surveyed stream (`stream-survey`) against the CI's limits
+  ([Performance](performance.md)).
 - `tools/differential`: compares what oxidged and ged_io 0.17.0 keep of the
   same files (reviewed differences in `allow.tsv`), and their speed (`perf`).
 - `tools/spec-tables/gen.py`: generates the specification tables

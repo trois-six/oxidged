@@ -50,6 +50,7 @@
 
 mod emit;
 pub(crate) mod head;
+mod spool;
 mod stream;
 mod xref;
 
@@ -75,7 +76,7 @@ pub(crate) use emit::{
     is_valid_pointer, new_xref, special_bytes,
 };
 pub(crate) use head::{PLACEHOLDER, complete as complete_head, needs_submitter, stub_submitter};
-pub use stream::GedcomStreamWriter;
+pub use stream::{GedcomStreamWriter, StreamSurvey};
 pub(crate) use xref::{XrefIndex, numbered_xref};
 
 /// The line terminator of written files.

@@ -169,6 +169,19 @@ impl<'n> IdTypes<'n> {
         }
     }
 
+    /// The records of a stream a survey looked at before it is written
+    /// ([`crate::StreamSurvey`]): `named` holds the type of the record
+    /// each identifier names (`None`: an extension record), the records'
+    /// stores being gone.
+    pub(crate) fn surveyed(named: HashMap<Box<str>, Option<StructId>>) -> IdTypes<'static> {
+        static EMPTY: std::sync::LazyLock<Store> = std::sync::LazyLock::new(Store::default);
+        IdTypes {
+            store: &EMPTY,
+            types: Types::Owned(Vec::new()),
+            made: named,
+        }
+    }
+
     /// The identifiers of `data`, whose records the pass checks one for
     /// one and whose identifiers are valid and unique: the record types
     /// come from its index as asked for, `type_of` giving the type of a
@@ -870,8 +883,7 @@ impl<'n> Conformer<'n> {
             }
             ids.take(&new, None, ty);
             if xref_error(&old, self.rules).is_some() && !self.renamed.contains_key(old.as_str()) {
-                self.renamed
-                    .insert(old.as_str().into(), new.as_str().into());
+                Rc::make_mut(&mut self.renamed).insert(old.as_str().into(), new.as_str().into());
             }
             self.repair(
                 r.line,
