@@ -3,7 +3,7 @@ type: "Benchmark Report"
 title: "Performance"
 description: "Time, throughput and peak memory of oxidged's pipelines, measured against ged_io 0.17.0, and how they are measured and checked."
 tags: [oxidged, performance, benchmarks]
-generated: { by: human:maintainer, at: 2026-11-30T16:32:26Z }
+generated: { by: human:maintainer, at: 2026-11-30T22:11:08Z }
 ---
 
 # Performance
@@ -47,14 +47,21 @@ Large files, wall time (median of 5) and peak resident set (Linux
 | Streaming read (`GedcomStreamParser`) | — (UTF-8 only) | 4.5 MB, any encoding |
 | Streaming write (`GedcomStreamParser` into `GedcomStreamWriter`, 147 MB/s) | — | 23 MB |
 
-A surveyed streaming write, which writes the bytes of the in-memory
-writer (`tools/perf`'s `stream-survey`: the file streamed into a
-`StreamSurvey`, then again into the surveyed `GedcomStreamWriter`, in
-GEDCOM 7.0), keeps about 100 bytes for each identifier besides: on the
-100,000 generated individuals (47 MB, 160,000 records) it peaks at 30 MB,
-where the streaming write peaks at 15 MB and the in-memory 7.0 write at
-164 MB, at about half the streaming write's throughput (two reads, and
-the conversion's look at each record twice).
+A surveyed streaming write writes the bytes of the in-memory writer,
+keeping about 100 bytes for each identifier besides. On the 100,000
+generated individuals (47 MB, 160,000 records), with `tools/perf`, where
+the streaming write runs at 130 MB/s and peaks at 15 MB, and the
+in-memory 7.0 write peaks at 166 MB:
+
+| Surveyed streaming write | Throughput | Peak memory |
+|---|---:|---:|
+| `stream-declared`: identifiers declared, one pass, in 5.5.1 | 115 MB/s | 49 MB, about 16 MB of them the list of identifiers the tool declares |
+| `stream-declared-v7`: the same in 7.0, the header written last | 100 MB/s | 60 MB, with the 8 MiB of output held in memory |
+| `stream-survey`: the records looked at in a first pass, in 7.0 | 63 MB/s | 41 MB |
+
+Writing the header last costs the copy of the output held back, through
+the temporary file beyond 8 MiB: the 7.0 write runs at 0.87 times the
+5.5.1 one, its conversion included.
 
 Producer profiles, on the 100,000 generated individuals (47 MB) and the
 two variants `tools/perf generate` writes of them (`ftm`, `paf`), wall time

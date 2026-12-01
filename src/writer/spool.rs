@@ -1,6 +1,7 @@
-//! The records a surveyed [`GedcomStreamWriter`](super::GedcomStreamWriter)
-//! holds back until the records of their type are written: kept in memory
-//! up to [`MEMORY`] bytes, then in a temporary file.
+//! What a surveyed [`GedcomStreamWriter`](super::GedcomStreamWriter) holds
+//! back: the records it writes once the records of their type are written
+//! ([`Spool`]), and the output written before its header ([`Body`]); each
+//! kept in memory up to [`MEMORY`] bytes, then in a temporary file.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -187,6 +188,47 @@ impl Spool {
     }
 }
 
+/// Output held back until what goes before it is written: in memory up to
+/// [`MEMORY`] bytes, then appended to a temporary file.
+#[derive(Default)]
+pub(crate) struct Body {
+    memory: Vec<u8>,
+    file: Option<SpoolFile>,
+}
+
+impl io::Write for Body {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.memory.extend_from_slice(buf);
+        if self.memory.len() > MEMORY {
+            if self.file.is_none() {
+                self.file = Some(SpoolFile::create()?);
+            }
+            if let Some(f) = &mut self.file {
+                f.file.write_all(&self.memory)?;
+                f.len += self.memory.len() as u64;
+            }
+            self.memory.clear();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Body {
+    /// Writes what is held to `out`, in order; the file is removed.
+    pub(crate) fn copy_to(mut self, out: &mut dyn Write) -> io::Result<()> {
+        if let Some(f) = &mut self.file {
+            f.file.seek(SeekFrom::Start(0))?;
+            let mut held = (&mut f.file).take(f.len);
+            io::copy(&mut held, out)?;
+        }
+        out.write_all(&self.memory)
+    }
+}
+
 /// The payload kinds of the encoding.
 const NONE: u8 = 0;
 const POINTER: u8 = 1;
@@ -319,6 +361,21 @@ mod tests {
         s.substructures.push(note);
         s.substructures.push(Structure::new("TITL"));
         s
+    }
+
+    #[test]
+    fn a_body_comes_back_whole_from_memory_and_file() {
+        let mut body = Body::default();
+        let line = b"0 @I1@ INDI\n1 NAME Ann /Example/\n";
+        let n = MEMORY / line.len() + 10;
+        for _ in 0..n {
+            body.write_all(line).unwrap();
+        }
+        assert!(body.file.is_some());
+        let mut out = Vec::new();
+        body.copy_to(&mut out).unwrap();
+        assert_eq!(out.len(), n * line.len());
+        assert!(out.chunks(line.len()).all(|c| c == line));
     }
 
     #[test]

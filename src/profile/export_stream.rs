@@ -8,10 +8,10 @@
 //! through the same steps on its own ([`Folder`]): folded as a draft,
 //! written as the text the whole export writes of it, at the same lines,
 //! read back as the record of a dataset of its own, then written by a
-//! [`GedcomStreamWriter`] that a survey of the records folded so made
-//! write what the whole export writes ([`StreamSurvey`]). What the folds
-//! did is kept by kind and step, and reported as the whole export reports
-//! it.
+//! [`GedcomStreamWriter`] that a survey of the records' identifiers made
+//! write what the whole export writes ([`StreamSurvey`]): the folds that
+//! stream change no tag, identifier or pointer. What the folds did is kept
+//! by kind and step, and reported as the whole export reports it.
 
 use std::io;
 
@@ -31,14 +31,15 @@ pub(super) struct Folder {
     declared: Box<str>,
     /// The line of the folded text the next record starts at.
     line: u32,
-    /// What the folds did and the importer's limits, when kept.
-    folds: Option<(StreamFolds, Limits<'static>)>,
+    /// What the folds did, and the importer's limits.
+    folds: StreamFolds,
+    limits: Limits<'static>,
 }
 
 impl Folder {
     /// A folder for `exporter`, and the header of `front` folded, as a
-    /// dataset; with `report`, what the folds did is kept.
-    pub(super) fn new(exporter: Exporter, front: &Dataset, report: bool) -> (Self, Dataset) {
+    /// dataset.
+    pub(super) fn new(exporter: Exporter, front: &Dataset) -> (Self, Dataset) {
         let mut folds = StreamFolds::default();
         let mut limits = exporter.limits();
         let mut text = String::new();
@@ -56,12 +57,12 @@ impl Folder {
         }
         let line = lines(&text).saturating_add(1);
         let typed = Dataset::parse_as_written(text);
-        let folds = report.then_some((folds, limits));
         let this = Self {
             exporter,
             declared: declared.into(),
             line,
             folds,
+            limits,
         };
         (this, typed)
     }
@@ -71,16 +72,10 @@ impl Folder {
     pub(super) fn fold(&mut self, record: RecordRef<'_>) -> Dataset {
         let mut text = String::new();
         let version = GedcomVersion::from_version_str(&self.declared);
-        let mut scratch = StreamFolds::default();
         for mut draft in drafts_of(record.dataset(), std::iter::once(record)) {
-            let (folds, limits) = match &mut self.folds {
-                Some((folds, limits)) => (folds, Some(limits)),
-                None => (&mut scratch, None),
-            };
-            self.exporter.fold_alone(&mut draft, false, None, folds);
-            if let Some(limits) = limits {
-                limits.record(&draft);
-            }
+            self.exporter
+                .fold_alone(&mut draft, false, None, &mut self.folds);
+            self.limits.record(&draft);
             draft.write_gedcom(&mut text, 0, version);
         }
         let line = self.line;
@@ -106,14 +101,14 @@ fn lines(text: &str) -> u32 {
 ///      0 @I1@ INDI\n1 NAME Ann /Example/\n1 RESI\n2 ADDR 1 Example Street\n0 TRLR\n",
 /// );
 /// let exporter = Exporter::named("familysearch").unwrap();
-/// // The records but the header, twice: surveyed, then written.
-/// let records = || data.records().skip(1);
 /// let Some(mut survey) = exporter.survey(&data) else {
 ///     unreachable!("FamilySearch's export streams");
 /// };
-/// records().for_each(|r| survey.add(r));
+/// // The records' identifiers, in the order they are written: one pass.
+/// survey.declare("SUBM", Some("@U1@"));
+/// survey.declare("INDI", Some("@I1@"));
 /// let mut stream = exporter.stream(Vec::new(), &data, survey)?;
-/// for record in records() {
+/// for record in data.records().skip(1) {
 ///     stream.write_record(record)?;
 /// }
 /// let (bytes, report) = stream.finish()?;
@@ -146,7 +141,7 @@ impl<W: io::Write> ExportStream<W> {
         front: &Dataset,
         survey: StreamSurvey,
     ) -> Result<Self, WriteError> {
-        let (folder, typed) = Folder::new(exporter.clone(), front, true);
+        let (folder, typed) = Folder::new(exporter.clone(), front);
         let counter = Counter {
             inner: writer,
             bytes: 0,
@@ -181,12 +176,12 @@ impl<W: io::Write> ExportStream<W> {
     /// As [`GedcomStreamWriter::finish`].
     pub fn finish(self) -> Result<(W, ExportReport), WriteError> {
         let (counter, written) = self.writer.finish()?;
-        let mut report = ExportReport::default();
-        if let Some((folds, limits)) = self.folder.folds {
-            report.folds = self.exporter.stream_folds(folds);
-            limits.done(&mut report);
-        }
-        report.repairs = written.repairs;
+        let mut report = ExportReport {
+            folds: self.exporter.stream_folds(self.folder.folds),
+            limits: Vec::new(),
+            repairs: written.repairs,
+        };
+        self.folder.limits.done(&mut report);
         self.exporter.size_limit(counter.bytes, &mut report);
         Ok((counter.inner, report))
     }

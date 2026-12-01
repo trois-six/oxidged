@@ -46,22 +46,6 @@ impl<'d> Built<'d> {
         }
     }
 
-    /// A record to write in `version`, the extension structures `adopt`
-    /// names written as the standard structures they stand for
-    /// ([`WriteCx::adopt`]).
-    pub(crate) fn adopting(
-        record: RecordRef<'d>,
-        version: GedcomVersion,
-        adopt: Option<&'d Adoptions>,
-    ) -> Self {
-        Self {
-            record: Some(record),
-            version,
-            adopt,
-            rewrite: None,
-        }
-    }
-
     /// How `record`, this one, writes.
     fn cx(&self, record: RecordRef<'d>) -> WriteCx<'d> {
         let mut cx = WriteCx::of(record.dataset(), self.version, true);

@@ -1422,14 +1422,21 @@ fn ged_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// `data` exported record by record with `exporter`, when its records
-/// stream: surveyed, then written, the header aside.
+/// stream, the header aside: their identifiers declared (`declared`), or
+/// looked at in a first pass.
 fn streamed_export(
     exporter: &Exporter,
     data: &Dataset,
+    declared: bool,
 ) -> Option<(Vec<u8>, profile::ExportReport)> {
     let mut survey = exporter.survey(data)?;
     for r in data.records().skip(1) {
-        survey.add(r);
+        if declared {
+            let xref = r.xref().map(|id| r.store().xref(id));
+            survey.declare(r.tag(data.version()), xref);
+        } else {
+            survey.add(r);
+        }
     }
     let mut stream = exporter.stream(Vec::new(), data, survey).unwrap();
     for r in data.records().skip(1) {
@@ -1499,10 +1506,14 @@ fn exports_that_do_not_stream_say_so() {
             .survey(&Dataset::new(GedcomVersion::V5_5_1))
             .is_none()
     );
-    // A writer's survey is not an export's.
-    let survey = oxidged::StreamSurvey::new(&oxidged::WriterConfig::default(), &data);
+    // A survey for another configuration (lines ended by CR LF).
+    let config = oxidged::WriterConfig {
+        line_ending: oxidged::LineEnding::CrLf,
+        ..oxidged::WriterConfig::default()
+    };
+    let survey = oxidged::StreamSurvey::new(&config, &data);
     let Err(oxidged::WriteError::Io(e)) = generic.stream(Vec::new(), &data, survey) else {
-        panic!("a writer's survey streamed an export");
+        panic!("a survey for another configuration streamed an export");
     };
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
 }
@@ -1510,30 +1521,36 @@ fn exports_that_do_not_stream_say_so() {
 /// Every export that streams writes, record by record, the bytes and the
 /// report its dataset path writes: on the profiles' fixtures and the
 /// crate's, on fictitious datasets (5.5.1 and 7.0) with what a record's
-/// repair or fold may meet, with the options that stream.
+/// repair or fold may meet, with the options that stream; the records'
+/// identifiers looked at, and declared where every pointer names a record
+/// (see `StreamSurvey::declare`).
 #[test]
 fn streamed_exports_write_what_the_dataset_path_writes() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut datasets: Vec<(String, Dataset)> = Vec::new();
+    // The datasets, and whether every pointer of theirs names a record.
+    let mut datasets: Vec<(String, Dataset, bool)> = Vec::new();
     for path in ged_files(&root.join("tests/fixtures"))
         .into_iter()
         .chain(ged_files(&dir().join("fixtures")))
     {
         let bytes = std::fs::read(&path).unwrap();
-        datasets.push((path.display().to_string(), Dataset::from_bytes(bytes)));
+        let data = Dataset::from_bytes(bytes);
+        datasets.push((path.display().to_string(), data, false));
     }
     for seed in 0..30 {
         for kind in [fictitious::Kind::Dangling, fictitious::Kind::Whole] {
             let text = fictitious::dataset(seed, kind);
             let data = Dataset::parse(text.as_str());
+            let resolve = kind == fictitious::Kind::Whole;
             if !fictitious::relocates(&text) {
                 let v7 = GedcomWriter::new()
                     .gedcom_version(GedcomVersion::V7_0)
                     .write_to_string(&data)
                     .unwrap();
-                datasets.push((format!("seed {seed} {kind:?} 7.0"), Dataset::parse(v7)));
+                let label = format!("seed {seed} {kind:?} 7.0");
+                datasets.push((label, Dataset::parse(v7), resolve));
             }
-            datasets.push((format!("seed {seed} {kind:?}"), data));
+            datasets.push((format!("seed {seed} {kind:?}"), data, resolve));
         }
     }
     let options = [
@@ -1552,11 +1569,21 @@ fn streamed_exports_write_what_the_dataset_path_writes() {
     ];
     let mut streamed = 0;
     let mut failures = Vec::new();
-    for (label, data) in &datasets {
+    let ways = |resolve: bool| {
+        if resolve {
+            &[true, false][..]
+        } else {
+            &[false][..]
+        }
+    };
+    for (label, data, resolve) in &datasets {
         for profile in export_profiles() {
-            for options in &options {
+            for (options, &declared) in options
+                .iter()
+                .flat_map(|o| ways(*resolve).iter().map(move |d| (o, d)))
+            {
                 let exporter = Exporter::new(profile).options(options.clone());
-                let Some((bytes, report)) = streamed_export(&exporter, data) else {
+                let Some((bytes, report)) = streamed_export(&exporter, data, declared) else {
                     continue;
                 };
                 streamed += 1;
@@ -1564,7 +1591,7 @@ fn streamed_exports_write_what_the_dataset_path_writes() {
                 let whole_report = exporter.write(&mut whole, data).unwrap();
                 if bytes != whole || report != whole_report {
                     failures.push(format!(
-                        "{label} for {} with {options:?}: {}\n{whole_report:?}\n---\n{report:?}",
+                        "{label} for {} with {options:?}, declared {declared}: {}\n{whole_report:?}\n---\n{report:?}",
                         profile.id(),
                         first_difference(
                             &String::from_utf8_lossy(&whole),

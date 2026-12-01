@@ -3,7 +3,7 @@
 //! ([`StreamSurvey`]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::rc::Rc;
 
@@ -23,7 +23,7 @@ use crate::model::{Dataset, Header};
 use crate::model::{RecordRef, Store};
 use crate::spec::conform::IdTypes;
 use crate::spec::conform::streamed::{Known, Outcome, Streamed, Typer};
-use crate::spec::conform::{Build, FieldOrder, model_order, record_rank};
+use crate::spec::conform::{FieldOrder, model_order, record_rank};
 use crate::spec::schema::StructId;
 use crate::spec::xref_error;
 use crate::tree::{Flat, Node, PayloadRef, Structure, Tag, Xref};
@@ -45,30 +45,36 @@ const STUB: &str = "@U1@";
 ///
 /// # Surveyed: what [`GedcomWriter`] writes
 ///
-/// Started with [`surveyed`](Self::surveyed) and the [`StreamSurvey`] of
-/// the records to come, and given those records in the same order, the
-/// order [`Dataset::records`] yields them, it writes the bytes
+/// Started with [`surveyed`](Self::surveyed) and a [`StreamSurvey`] that
+/// was told the records to come (their tags and identifiers, declared or
+/// looked at), and given those records in the same order, the order
+/// [`Dataset::records`] yields them, it writes the bytes
 /// [`GedcomWriter::write`] writes of the dataset they are the records of,
-/// and returns the same report. The survey tells it, before the header,
-/// what the records to come would change: their identifiers and the
-/// types of the records they name (renames, dangling pointers, the
-/// identifiers of the records it adds), the first submitter the header
-/// points to, and the extension tags of known meaning a conversion to 7.x
-/// declares in `HEAD.SCHMA`. The records that [`GedcomWriter`] places
-/// after the records of their type — those a conversion takes out of
-/// another (multimedia records of inline `OBJE`, source records of `SOUR`
+/// and returns the same report. The survey tells it, before the first
+/// record, what the records to come change: the type of the record each
+/// identifier names (pointers to no record or to a record of another type
+/// are repaired), the renames of invalid and repeated identifiers, the
+/// identifiers of the records without one, the first submitter the header
+/// points to. The records that [`GedcomWriter`] places after the records
+/// of their type — those a conversion to 7.x takes out of another
+/// (multimedia records of inline `OBJE`, source records of `SOUR`
 /// citations in words) and the notes moved out of a 5.5.1 record over
 /// 32K — are held back until a record of a later type comes, then
-/// written: in memory up to 8 MiB of them, beyond that in a temporary
+/// written. Converting 5.5.1 records to 7.x, it writes the header last,
+/// declaring in `HEAD.SCHMA` the extension tags of known meaning the
+/// records used: what it writes before goes to the writer only when
+/// [`finish`](Self::finish) has written the header. Held back, records and
+/// output are kept in memory up to 8 MiB each, beyond that in a temporary
 /// file of the system's temporary directory, removed once written.
 ///
 /// Its memory is then bounded by one record, the survey's identifiers
-/// (each identifier of the records and their pointers once, about 100
-/// bytes each), and the records held back (8 MiB, and about 48 bytes for
-/// each one held in the file). What stays apart from [`GedcomWriter`]:
+/// (about 100 bytes each), and what is held back (8 MiB each, and about
+/// 48 bytes for each record held in the file). What stays apart from
+/// [`GedcomWriter`]:
 ///
 /// - a structure that a repair relocates under a `HEAD.SCHMA` declaration
-///   (7.x) becomes a plain extension structure, the header being written;
+///   (7.x) becomes a plain extension structure, the header being repaired
+///   before the records;
 /// - the notes moved out of a 5.5.1 source, repository or multimedia
 ///   record over 32K, or out of an extension record, which
 ///   [`GedcomWriter`] places with the notes, before those records, are
@@ -78,6 +84,15 @@ const STUB: &str = "@U1@";
 /// - a dataset whose producer's conventions are interpreted when it is
 ///   written in 7.x ([`Dataset::producer`], [`crate::profile`]) is written
 ///   without that interpretation;
+/// - converting to 7.x, the identifiers of the records the conversion
+///   adds (`@M1@`, `@S1@`… as records come) are made after those of the
+///   records without one and of the records renamed, where
+///   [`GedcomWriter`] makes them first: they differ when a multimedia or
+///   source record has no identifier, or an invalid one whose valid form
+///   is one of theirs (`@m1@`);
+/// - an identifier the survey was not told of, which only a pointer to no
+///   record holds when the identifiers are declared
+///   ([`StreamSurvey::declare`]), may be one the writer makes;
 /// - when [`GedcomWriter`] repairs the dataset as a whole (it leaves
 ///   credentials out ([`Credentials`]), its header needs a repair, a 5.5.1
 ///   record is over 32K) and a repair takes out the only pointer holding
@@ -220,6 +235,46 @@ struct StreamConversion {
     target: GedcomVersion,
 }
 
+impl StreamConversion {
+    /// The conversion `conv` of the records written after the header
+    /// `head`, which it converts. `surveyed` (`void`: the identifier the
+    /// record named `@VOID@` takes, if one is), the header declares none of
+    /// the extension tags of known meaning yet; not surveyed, it declares
+    /// them all, the records to come may use any. The header to write
+    /// last, when there is one (`given`), is the header as given.
+    fn start(
+        mut conv: Converter,
+        head: &mut Structure,
+        surveyed: bool,
+        void: Option<Box<str>>,
+        given: &mut Option<Structure>,
+    ) -> Self {
+        conv.read_head(head);
+        if let Some(void) = void {
+            conv.rename_void(void);
+        }
+        let known = if surveyed {
+            BTreeSet::new()
+        } else {
+            conv.declarable()
+        };
+        if let Some(last) = given.as_mut() {
+            last.clone_from(head);
+        }
+        let target = conv.target();
+        let order = crate::model::field_order(target);
+        if conv.head(head, &known) {
+            model_order(head, target, order);
+        }
+        Self {
+            watch: Rc::new(Watch::new(conv.clone())),
+            conv,
+            order,
+            target,
+        }
+    }
+}
+
 impl<W: io::Write> std::fmt::Debug for GedcomStreamWriter<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GedcomStreamWriter")
@@ -236,13 +291,19 @@ struct Surveyed {
     /// own (renamed, or given to a record without one), by the record's
     /// rank among the records given, from 1.
     names: HashMap<u64, Box<str>>,
-    /// The identifiers of the records the conversion adds, by prefix, in
-    /// the order it asks for them.
-    fresh: HashMap<Box<str>, VecDeque<Box<str>>>,
+    /// By the rank of a renamed record, the index of its repair among
+    /// the repairs, whose line is the record's.
+    renames: HashMap<u64, usize>,
     /// Every identifier the records use, as a record's or a pointer's, and
     /// every one made before the first record: what a new identifier is
     /// none of.
     used: Rc<XrefIndex<'static, ()>>,
+    /// The record types, for the records a conversion adds.
+    typer: Typer,
+    /// The extension tags of known meaning the conversion used.
+    known: BTreeSet<&'static str>,
+    /// The header, when it is written last ([`Deferred`]).
+    deferred: Option<Deferred>,
     /// The records given so far, and the records surveyed.
     given: u64,
     expected: u64,
@@ -251,6 +312,22 @@ struct Surveyed {
     /// The repairs of the notes moved out of 5.5.1 records over 32K, which
     /// the whole pass makes after the others.
     sizes: Vec<Repair>,
+}
+
+/// The header of a surveyed write converted to 7.x, written last: it
+/// declares the extension tags of known meaning the records use, which
+/// only they tell. The output before it goes to a [`spool::Body`].
+struct Deferred {
+    /// The header as given, read by the conversion.
+    head: Structure,
+    /// What it points to when it needs a submitter, and whether a stub
+    /// submitter goes after it.
+    submitter: String,
+    stub: bool,
+    /// The writer's configuration, for the header's lines.
+    writer: GedcomWriter,
+    /// The output written so far.
+    body: spool::Body,
 }
 
 impl<W: io::Write> GedcomStreamWriter<W> {
@@ -307,13 +384,15 @@ impl<W: io::Write> GedcomStreamWriter<W> {
         Self::start(writer, config, header, data.store(), data.version(), None)
     }
 
-    /// Starts writing to `writer` the records `survey` looked at, after
+    /// Starts writing to `writer` the records `survey` was told of, after
     /// the header of `front`, with the configuration and the version the
     /// survey was made for ([`StreamSurvey::new`], given the same `front`):
     /// the records follow, given to [`write_record`](Self::write_record)
-    /// in the order the survey was given them. The output and the report
+    /// in the order the survey was told them. The output and the report
     /// are those [`GedcomWriter::write`] gives of the dataset whose records
-    /// they are ([`GedcomStreamWriter`] says where they are not).
+    /// they are ([`GedcomStreamWriter`] says where they are not). The
+    /// header is written now, or, converting 5.5.1 records to 7.x, by
+    /// [`finish`](Self::finish).
     ///
     /// # Errors
     ///
@@ -349,37 +428,22 @@ impl<W: io::Write> GedcomStreamWriter<W> {
         let rules = gw.config().version.unwrap_or(from).rules();
         let encoding = gw.encoding(rules);
         let mut sink = gw.sink(None, rules, encoding, policy);
-        if gw.wants_bom(rules, encoding, false) {
+        // Converted to 7.x after a survey, the header is written last.
+        let last = survey.is_some() && rules.version.is_v7() && !from.is_v7();
+        if gw.wants_bom(rules, encoding, false) && !last {
             sink.bom();
         }
         let cx = WriteCx::owned(store, rules.version, true);
         let mut head = header.to_node("HEAD", &cx);
         // What the survey found, the identifiers made before any record.
         let mut plan = survey.map(|s| s.plan(&head));
+        // Kept as given, to write last.
+        let mut given_head = last.then(Structure::default);
+        let surveyed = plan.is_some();
         let convert =
-            Converter::new(from, rules.version, gw.config().conversion, false).map(|mut conv| {
-                conv.read_head(&head);
-                let known = match &mut plan {
-                    Some(plan) => {
-                        if let Some(void) = plan.void.take() {
-                            conv.rename_void(void);
-                        }
-                        std::mem::take(&mut plan.known)
-                    }
-                    // The records to come may use any extension tag of
-                    // known meaning: the header declares them all.
-                    None => conv.declarable(),
-                };
-                let order = crate::model::field_order(rules.version);
-                if conv.head(&mut head, &known) {
-                    model_order(&mut head, rules.version, order);
-                }
-                StreamConversion {
-                    watch: Rc::new(Watch::new(conv.clone())),
-                    conv,
-                    order,
-                    target: rules.version,
-                }
+            Converter::new(from, rules.version, gw.config().conversion, false).map(|conv| {
+                let void = plan.as_mut().and_then(|p| p.void.take());
+                StreamConversion::start(conv, &mut head, surveyed, void, &mut given_head)
             });
         let (submitter, new_stub, known) = match &mut plan {
             Some(plan) => (plan.submitter.clone(), plan.stub, plan.known_ids.take()),
@@ -388,22 +452,32 @@ impl<W: io::Write> GedcomStreamWriter<W> {
         let mut took = false;
         let mut conform = Streamed::header(rules.version, &mut head, &submitter, &mut took, known);
         let mut xrefs = StreamXrefs::new(rules);
+        // A stub submitter is written when the header points to one.
+        let stubbed = took && new_stub;
         let survey = plan.map(|plan| {
             // The renames come first, as the whole pass makes them.
             conform.repairs.splice(0..0, plan.repairs);
             xrefs.renamed = plan.renamed;
+            let deferred = given_head.map(|head| Deferred {
+                head,
+                submitter: submitter.clone(),
+                stub: stubbed,
+                writer: gw.clone(),
+                body: spool::Body::default(),
+            });
             Surveyed {
                 names: plan.names,
-                fresh: plan.fresh,
+                renames: plan.renames,
                 used: Rc::new(plan.used),
+                typer: plan.typer,
+                known: BTreeSet::new(),
+                deferred,
                 given: 0,
                 expected: plan.expected,
                 spool: Spool::default(),
                 sizes: Vec::new(),
             }
         });
-        // A stub submitter is written when the header points to one.
-        let stubbed = took && new_stub;
         let mut this = Self {
             writer,
             policy,
@@ -418,6 +492,9 @@ impl<W: io::Write> GedcomStreamWriter<W> {
             survey,
         };
         this.repairs_since(0)?;
+        if this.survey.as_ref().is_some_and(|s| s.deferred.is_some()) {
+            return Ok(this);
+        }
         let stub = stubbed.then(|| {
             if this.survey.is_none() {
                 this.xrefs.take(STUB);
@@ -435,7 +512,7 @@ impl<W: io::Write> GedcomStreamWriter<W> {
         if let Some(stub) = stub {
             put_structure(&mut out, &stub)?;
         }
-        this.sink.drain_to(&mut this.writer, false)?;
+        this.drain(false)?;
         Ok(this)
     }
 
@@ -453,6 +530,12 @@ impl<W: io::Write> GedcomStreamWriter<W> {
     pub fn write_record(&mut self, record: RecordRef<'_>) -> Result<(), WriteError> {
         if let Some(s) = &mut self.survey {
             s.given += 1;
+            // A rename is reported at the record's line.
+            if let Some(&at) = s.renames.get(&s.given)
+                && let Some(repair) = self.conform.repairs.get_mut(at)
+            {
+                repair.line = record_line(record, self.rules.version);
+            }
             let rank = match record.tag(self.rules.version) {
                 // Left out, or written as an extension record.
                 "TRLR" => None,
@@ -536,13 +619,13 @@ impl<W: io::Write> GedcomStreamWriter<W> {
                     self.repairs_since(mark)?;
                     if !matches!(outcome, Outcome::Convert) {
                         self.put_outcome(outcome, xref, tag, mark)?;
-                        return self.sink.drain_to(&mut self.writer, false);
+                        return self.drain(false);
                     }
                 }
                 self.convert_record(&built, xref, tag, &uses)?;
             }
         }
-        self.sink.drain_to(&mut self.writer, false)
+        self.drain(false)
     }
 
     /// The identifiers the records use: those the survey found, else
@@ -591,19 +674,20 @@ impl<W: io::Write> GedcomStreamWriter<W> {
         };
         let mut s = built_structure(built);
         let mut out = Out::default();
-        let fate = if let Some(survey) = &mut self.survey {
-            let mut fresh = SurveyFresh {
-                fresh: &mut survey.fresh,
-                xrefs: &mut self.xrefs,
-                uses,
-            };
-            c.conv.record(&mut s, &mut fresh, &mut out)
-        } else {
-            let mut fresh = StreamFresh(&mut self.xrefs, uses);
-            c.conv.record(&mut s, &mut fresh, &mut out)
-        };
+        let mut fresh = StreamFresh(&mut self.xrefs, uses);
+        let fate = c.conv.record(&mut s, &mut fresh, &mut out);
         if fate == Fate::Remove {
             return Ok(());
+        }
+        if let Some(survey) = &mut self.survey {
+            // What the header declares, and what the records added are.
+            survey.known.append(&mut out.known);
+            for r in &out.records {
+                if let Some(x) = &r.xref {
+                    let ty = survey.typer.of(r.tag.as_str());
+                    self.conform.name(x.as_str(), ty);
+                }
+            }
         }
         model_order(&mut s, c.target, c.order);
         let mut added = std::mem::take(&mut out.records);
@@ -727,7 +811,7 @@ impl<W: io::Write> GedcomStreamWriter<W> {
                 spool::Kind::Note => self.put_with(&s, held.xref.as_deref())?,
                 spool::Kind::Added => self.put_converted(&s, held.xref, &uses)?,
             }
-            self.sink.drain_to(&mut self.writer, false)?;
+            self.drain(false)?;
         }
         spool.settle()?;
         if let Some(survey) = &mut self.survey {
@@ -774,14 +858,85 @@ impl<W: io::Write> GedcomStreamWriter<W> {
         };
         out.sink.source_line = 0;
         out.put(0, None, "TRLR", PayloadRef::None)?;
-        self.sink.drain_to(&mut self.writer, true)?;
+        self.drain(true)?;
+        let mut lines = Vec::new();
+        if let Some(deferred) = self.survey.as_mut().and_then(|s| s.deferred.take()) {
+            lines = self.write_head_last(deferred)?;
+        }
         self.writer.flush()?;
         let mut repairs = std::mem::take(&mut self.conform.repairs);
         if let Some(s) = &mut self.survey {
             repairs.append(&mut s.sizes);
         }
+        repairs.append(&mut lines);
         repairs.append(&mut self.sink.repairs);
         Ok((self.writer, WriteReport { repairs }))
+    }
+
+    /// Hands the sink's output to the writer, or, when the header is
+    /// written last, to the output held back.
+    fn drain(&mut self, all: bool) -> Result<(), WriteError> {
+        match self.survey.as_mut().and_then(|s| s.deferred.as_mut()) {
+            Some(d) => self.sink.drain_to(&mut d.body, all),
+            None => self.sink.drain_to(&mut self.writer, all),
+        }
+    }
+
+    /// Writes the header `deferred` holds, declaring the extension tags of
+    /// known meaning the records used, then the output held back: the
+    /// repairs of the header's lines. The output lines the repairs of the
+    /// lines held back name are counted after the header's.
+    fn write_head_last(&mut self, deferred: Deferred) -> Result<Vec<Repair>, WriteError> {
+        let Deferred {
+            mut head,
+            submitter,
+            stub,
+            writer,
+            body,
+        } = deferred;
+        let rules = self.rules;
+        let known = self
+            .survey
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.known))
+            .unwrap_or_default();
+        if let Some(c) = &self.convert
+            && c.conv.head(&mut head, &known)
+        {
+            model_order(&mut head, c.target, c.order);
+        }
+        // Completed and repaired as when it was looked at first, the
+        // repairs reported then.
+        let mut took = false;
+        let _ = Streamed::header(
+            rules.version,
+            &mut head,
+            &submitter,
+            &mut took,
+            self.conform.known(),
+        );
+        map_pointers(&mut head, &mut self.xrefs);
+        let encoding = writer.encoding(rules);
+        let mut sink = writer.sink(None, rules, encoding, self.policy);
+        if writer.wants_bom(rules, encoding, false) {
+            sink.bom();
+        }
+        head::complete(&mut head, rules, sink.charset(), None);
+        let mut out = Emitter {
+            rules,
+            sink: &mut sink,
+        };
+        put_structure(&mut out, &head)?;
+        if stub {
+            put_structure(&mut out, &head::stub_submitter(submitter))?;
+        }
+        let before = sink.line_no().saturating_sub(1);
+        sink.drain_to(&mut self.writer, true)?;
+        body.copy_to(&mut self.writer)?;
+        for r in &mut self.sink.repairs {
+            r.detail = shift_output_line(&r.detail, before);
+        }
+        Ok(std::mem::take(&mut sink.repairs))
     }
 
     /// Fails with the first repair made since `mark` under
@@ -934,24 +1089,6 @@ impl Fresh for StreamFresh<'_> {
     }
 }
 
-/// The identifiers of the records a conversion adds, as the survey found
-/// them ([`StreamSurvey`]); should the conversion ask for more, the first
-/// not written and not used ([`StreamXrefs::fresh`]).
-struct SurveyFresh<'x> {
-    fresh: &'x mut HashMap<Box<str>, VecDeque<Box<str>>>,
-    xrefs: &'x mut StreamXrefs,
-    uses: &'x dyn Fn(&str) -> bool,
-}
-
-impl Fresh for SurveyFresh<'_> {
-    fn fresh(&mut self, prefix: &str) -> Box<str> {
-        match self.fresh.get_mut(prefix).and_then(VecDeque::pop_front) {
-            Some(x) => x,
-            None => self.xrefs.fresh(prefix, self.uses).into(),
-        }
-    }
-}
-
 impl Pointers for StreamXrefs {
     fn pointer<'p>(&mut self, pointer: &'p str) -> Cow<'p, str> {
         if self.rules.xref == XrefGrammar::V7 && pointer == "@VOID@" {
@@ -967,20 +1104,19 @@ impl Pointers for StreamXrefs {
     }
 }
 
-/// A first pass over the records a [`GedcomStreamWriter`] is to write, so
-/// that it writes what [`GedcomWriter`] writes of them
-/// ([`GedcomStreamWriter::surveyed`]).
+/// What a [`GedcomStreamWriter`] must know of the records it is to write
+/// before it writes them, so that it writes what [`GedcomWriter`] writes
+/// of them ([`GedcomStreamWriter::surveyed`]): each record's tag and
+/// identifier, in the order the writer will be given the records.
 ///
-/// Given each record, in the order the writer will be given them, the
-/// survey keeps what the records to come would change of the output:
-/// every identifier the records hold (theirs and their pointers'), the
-/// type of the record each names, the records whose identifier is invalid
-/// or repeated, the first submitter and, for a conversion to the other
-/// version family, the identifiers of the records it adds and the
-/// extension tags of known meaning it uses. It holds no record: its memory
-/// is about 100 bytes for each identifier, the records' and the pointers'.
-/// Surveying a record costs a look at its identifiers and pointers; for a
-/// conversion, the records that need converting are converted once more.
+/// A program that knows its records' identifiers declares them
+/// ([`declare`](Self::declare)), without building a record; one that
+/// does not looks at each record first ([`add`](Self::add): its tag, its
+/// identifier and its pointers' identifiers, without writing it). From
+/// them the survey tells the writer the type of the record each
+/// identifier names, the renames of invalid and repeated identifiers, the
+/// identifiers of the records without one, the first submitter. It holds
+/// no record: its memory is about 100 bytes for each identifier.
 ///
 /// ```rust
 /// use oxidged::{Dataset, GedcomStreamWriter, GedcomVersion, GedcomWriter, StreamSurvey, WriterConfig};
@@ -991,11 +1127,10 @@ impl Pointers for StreamXrefs {
 ///      1 OBJE\n2 FILE photo.jpg\n3 FORM jpg\n0 @S1@ SOUR\n1 TITL Register\n0 TRLR\n",
 /// );
 /// let config = WriterConfig { version: Some(GedcomVersion::V7_0), ..WriterConfig::default() };
-/// // The first pass, then the second, over the same records in the same order.
+/// // The identifiers, in the order the records are written: one pass.
 /// let mut survey = StreamSurvey::new(&config, &data);
-/// for record in data.records().skip(1) {
-///     survey.add(record);
-/// }
+/// survey.declare("INDI", Some("@I1@"));
+/// survey.declare("SOUR", Some("@S1@"));
 /// let mut writer = GedcomStreamWriter::surveyed(Vec::new(), &data, survey)?;
 /// for record in data.records().skip(1) {
 ///     writer.write_record(record)?;
@@ -1011,11 +1146,11 @@ impl Pointers for StreamXrefs {
 pub struct StreamSurvey {
     config: WriterConfig,
     rules: &'static VersionRules,
-    /// The conversion of records of the other version family, and the
-    /// extensions their records write as standard structures.
-    conv: Option<(Converter, Option<&'static crate::convert::Adoptions>)>,
+    /// The conversion of records of the other version family.
+    conv: Option<Converter>,
     typer: Typer,
-    /// Every identifier the records hold, theirs and their pointers'.
+    /// Every identifier the records hold, theirs and, looked at, their
+    /// pointers'.
     used: XrefIndex<'static, ()>,
     /// The type of the record each identifier names (`None`: an extension
     /// record): the first record holding it, when it is valid.
@@ -1034,28 +1169,15 @@ pub struct StreamSurvey {
     /// The 5.5.1 record named `@VOID@` converted to 7.x: its rank and
     /// type.
     void: Option<(u64, Option<StructId>)>,
-    /// The extension tags of known meaning the conversion uses.
-    known: BTreeSet<&'static str>,
-    /// The identifiers the conversion asks for: by prefix, how many, and
-    /// the type of the records they name.
-    fresh: Vec<(Box<str>, usize, Option<StructId>)>,
     /// The records surveyed.
     records: u64,
-    /// What a record given is surveyed as: itself, or what an export
-    /// writes of it ([`StreamSurvey::refolding`]).
-    refold: Option<Refold>,
 }
-
-/// What an export writes of a record, read back as the records of a
-/// dataset ([`crate::profile::Exporter::survey`]).
-pub(crate) type Refold = Box<dyn FnMut(RecordRef<'_>) -> Dataset>;
 
 /// A record whose identifier the writer renames ([`StreamSurvey`]).
 struct Irregular {
     rank: u64,
     xref: Box<str>,
     ty: Option<StructId>,
-    line: u32,
 }
 
 impl std::fmt::Debug for StreamSurvey {
@@ -1081,11 +1203,7 @@ impl StreamSurvey {
         let default = Header::default();
         let header = front.header().unwrap_or(&default);
         let head = header.to_node("HEAD", &WriteCx::owned(front.store(), to, true));
-        let conv = Converter::new(from, to, config.conversion, false).map(|mut conv| {
-            conv.read_head(&head);
-            let adopt = (to.is_v7() && !from.is_v7()).then_some(&crate::convert::ADOPTED_UP);
-            (conv, adopt)
-        });
+        let conv = Converter::new(from, to, config.conversion, false);
         let mut this = Self {
             typer: Typer::new(to, &head),
             config,
@@ -1098,29 +1216,12 @@ impl StreamSurvey {
             missing: Vec::new(),
             submitter: None,
             void: None,
-            known: BTreeSet::new(),
-            fresh: Vec::new(),
             records: 0,
-            refold: None,
         };
         if let Some(h) = front.header_ref() {
             this.note_pointers(RecordRef::Header(h));
         }
         this
-    }
-
-    /// [`StreamSurvey::new`] of records that `refold` rewrites before they
-    /// are surveyed, as an export rewrites them before it writes them.
-    pub(crate) fn refolding(config: &WriterConfig, front: &Dataset, refold: Refold) -> Self {
-        let mut this = Self::new(config, front);
-        this.refold = Some(refold);
-        this
-    }
-
-    /// Whether the survey rewrites the records it is given
-    /// ([`StreamSurvey::refolding`]).
-    pub(crate) fn refolds(&self) -> bool {
-        self.refold.is_some()
     }
 
     /// The configuration the records are written with.
@@ -1140,41 +1241,44 @@ impl StreamSurvey {
         });
     }
 
-    /// Looks at `record`, the next the writer is to write.
+    /// Looks at `record`, the next the writer is to write: its tag, its
+    /// identifier and those its pointers hold.
     pub fn add(&mut self, record: RecordRef<'_>) {
-        if let Some(mut refold) = self.refold.take() {
-            let folded = refold(record);
-            for r in folded.records() {
-                self.look(r);
-            }
-            self.refold = Some(refold);
-            return;
-        }
-        self.look(record);
-    }
-
-    /// [`StreamSurvey::add`] of a record as it is written.
-    fn look(&mut self, record: RecordRef<'_>) {
-        self.records += 1;
-        let rank = self.records;
         self.note_pointers(record);
         let xref = record.xref().map(|id| record.store().xref(id));
+        match record {
+            // An extension record (a second header) without an identifier.
+            RecordRef::Header(_) => self.records += 1,
+            _ => self.declare(record.tag(self.rules.version), xref),
+        }
+    }
+
+    /// Declares the next record the writer is to write: its tag (`INDI`,
+    /// `FAM`, `NOTE`…, as the records' version writes it) and its
+    /// identifier, if it has one.
+    ///
+    /// The writer takes a pointer to an identifier no record declared to
+    /// name no record, as the dataset path takes a pointer to an
+    /// identifier no record has: it repairs it as the dataset path repairs
+    /// that pointer, and an identifier it makes (a record's without one, a
+    /// stub submitter's, a moved note's, a record's a conversion adds) may
+    /// be that one, which the dataset path avoids.
+    pub fn declare(&mut self, tag: &str, xref: Option<&str>) {
+        self.records += 1;
+        let rank = self.records;
         if let Some(x) = xref
             && !self.used.contains_key(x)
         {
             self.used.insert(Cow::Owned(x.to_string()), ());
         }
-        let version = self.rules.version;
-        let tag = record.tag(version);
-        if matches!(record, RecordRef::Header(_)) || tag == "TRLR" {
-            // An extension record (a second header, a trailer with
-            // content) without an identifier, or the trailer left out.
+        if tag == "TRLR" {
+            // The trailer, left out or an extension record.
             return;
         }
         let mut written = tag;
         let mut late = false;
         let mut void = false;
-        if let Some((conv, adopt)) = &self.conv {
+        if let Some(conv) = &self.conv {
             let (retagged, fate) = conv.record_tag(tag);
             if fate == Fate::Remove {
                 return;
@@ -1184,26 +1288,6 @@ impl StreamSurvey {
                 written = t;
             }
             void = conv.names_void(xref);
-            let built = Built::adopting(record, version, *adopt);
-            let mut flat = Flat::default();
-            built.build(&mut flat);
-            if let Some(root) = flat.root()
-                && conv.needs(root)
-            {
-                let mut s = root.to_owned_structure();
-                let mut out = Out::default();
-                let mut count = Counting(&mut self.fresh);
-                let _ = conv.record(&mut s, &mut count, &mut out);
-                self.known.append(&mut out.known);
-                for r in &out.records {
-                    let prefix = r.xref.as_ref().map(|x| x.as_str().trim_matches('@'));
-                    let ty = self.typer.of(r.tag.as_str());
-                    if let Some(slot) = self.fresh.iter_mut().find(|(p, _, _)| Some(&**p) == prefix)
-                    {
-                        slot.2 = slot.2.or(ty);
-                    }
-                }
-            }
         }
         let ty = self.typer.of(written);
         match xref {
@@ -1213,7 +1297,6 @@ impl StreamSurvey {
                 rank,
                 xref: x.into(),
                 ty,
-                line: record_line(record, version),
             }),
             Some(x) => {
                 let valid = xref_error(x, self.rules).is_none();
@@ -1224,7 +1307,6 @@ impl StreamSurvey {
                         rank,
                         xref: x.into(),
                         ty,
-                        line: record_line(record, version),
                     };
                     if late {
                         self.late.push(irregular);
@@ -1245,9 +1327,9 @@ impl StreamSurvey {
     }
 
     /// What the writer makes of the survey before the first record, as
-    /// [`GedcomWriter`] makes it of the dataset: the identifiers of the
-    /// records a conversion adds, the renames, the stub submitter when the
-    /// header `head` needs one (it has no `SUBM` pointer, or one the
+    /// [`GedcomWriter`] makes it of the dataset: the identifier of the
+    /// record named `@VOID@` in 7.x, the renames, the stub submitter when
+    /// the header `head` needs one (it has no `SUBM` pointer, or one the
     /// repair leaves out, naming no submitter) and no record is one, the
     /// identifiers of the records without one.
     fn plan(self, head: &Structure) -> Plan {
@@ -1258,23 +1340,14 @@ impl StreamSurvey {
             types: self.named,
             names: HashMap::new(),
         };
-        // The conversion's identifiers first, as it is planned before the
-        // conformance repair: `@VOID_1@` first of all.
+        // The conversion's identifier first, as it is planned before the
+        // conformance repair.
         let void = self.void.map(|(rank, ty)| {
             let x = ids.alloc("VOID_");
             ids.names.insert(rank, x.clone());
             ids.types.insert(x.clone(), ty);
             x
         });
-        let mut fresh: HashMap<Box<str>, VecDeque<Box<str>>> = HashMap::new();
-        for (prefix, count, ty) in self.fresh {
-            let queue = fresh.entry(prefix.clone()).or_default();
-            for _ in 0..count {
-                let x = ids.alloc(&prefix);
-                ids.types.insert(x.clone(), ty);
-                queue.push_back(x);
-            }
-        }
         // The records made extension records take theirs last; the
         // records named `@VOID@` after the first are named as it is.
         let mut irregular = self.irregular;
@@ -1290,7 +1363,11 @@ impl StreamSurvey {
                 irregular.push(r);
             }
         }
-        let (renamed, repairs) = ids.rename(irregular);
+        let Renames {
+            renamed,
+            repairs,
+            at: rename_at,
+        } = ids.rename(irregular);
         // The header points to the first submitter, else to a stub.
         let first = self
             .submitter
@@ -1329,16 +1406,16 @@ impl StreamSurvey {
         };
         Plan {
             names,
-            fresh,
             used,
             renamed,
             repairs,
+            renames: rename_at,
             expected: self.records,
             void,
-            known: self.known,
             submitter,
             stub,
             known_ids: Some(known_ids),
+            typer: self.typer,
         }
     }
 }
@@ -1355,8 +1432,7 @@ struct Making {
 }
 
 impl Making {
-    /// The first `@<prefix>n@` not used, taken: what a conversion's
-    /// identifiers are, one prefix after the other.
+    /// The first `@<prefix>n@` not used, taken.
     fn alloc(&mut self, prefix: &str) -> Box<str> {
         (1..usize::MAX)
             .map(|n| format!("@{prefix}{n}@"))
@@ -1371,11 +1447,14 @@ impl Making {
     }
 
     /// Renames the `irregular` records, as the conformance repair does:
-    /// the renamed invalid identifiers, and the repairs to report.
-    fn rename(&mut self, irregular: Vec<Irregular>) -> (HashMap<Box<str>, Box<str>>, Vec<Repair>) {
+    /// the renamed invalid identifiers, the repairs to report (their lines
+    /// set as the records are written) and, by record rank, the index of
+    /// its repair.
+    fn rename(&mut self, irregular: Vec<Irregular>) -> Renames {
         let rules = self.rules;
         let mut renamed: HashMap<Box<str>, Box<str>> = HashMap::new();
         let mut repairs = Vec::with_capacity(irregular.len());
+        let mut at = HashMap::with_capacity(irregular.len());
         for r in irregular {
             let candidate = new_xref(rules, &r.xref);
             let mut new = candidate.clone();
@@ -1389,14 +1468,19 @@ impl Making {
             if xref_error(&r.xref, rules).is_some() && !renamed.contains_key(&r.xref) {
                 renamed.insert(r.xref.clone(), new.clone());
             }
+            at.insert(r.rank, repairs.len());
             repairs.push(Repair::new(
-                r.line,
+                0,
                 RepairKind::Xref,
                 format!("identifier {} written as {new}", r.xref),
             ));
             self.names.insert(r.rank, new);
         }
-        (renamed, repairs)
+        Renames {
+            renamed,
+            repairs,
+            at,
+        }
     }
 
     /// Names the standard records without an identifier (`missing`: their
@@ -1418,38 +1502,34 @@ impl Making {
     }
 }
 
+/// The renames [`Making::rename`] makes.
+struct Renames {
+    /// The new identifier of each invalid identifier.
+    renamed: HashMap<Box<str>, Box<str>>,
+    /// The repairs to report, their lines set as the records are written.
+    repairs: Vec<Repair>,
+    /// By the rank of a renamed record, the index of its repair.
+    at: HashMap<u64, usize>,
+}
+
 /// What [`StreamSurvey::plan`] makes of a survey.
 struct Plan {
     names: HashMap<u64, Box<str>>,
-    fresh: HashMap<Box<str>, VecDeque<Box<str>>>,
     used: XrefIndex<'static, ()>,
     renamed: Rc<HashMap<Box<str>, Box<str>>>,
     /// The renames, to report first.
     repairs: Vec<Repair>,
+    /// By the rank of a renamed record, the index of its repair.
+    renames: HashMap<u64, usize>,
     expected: u64,
     /// The identifier the record named `@VOID@` takes.
     void: Option<Box<str>>,
-    /// The extension tags of known meaning the header declares.
-    known: BTreeSet<&'static str>,
     /// What the header points to when it needs a submitter, and whether
     /// that is a stub to write.
     submitter: String,
     stub: bool,
     known_ids: Option<Known>,
-}
-
-/// Counts the identifiers a conversion asks for, by prefix
-/// ([`StreamSurvey::add`]).
-struct Counting<'c>(&'c mut Vec<(Box<str>, usize, Option<StructId>)>);
-
-impl Fresh for Counting<'_> {
-    fn fresh(&mut self, prefix: &str) -> Box<str> {
-        match self.0.iter_mut().find(|(p, _, _)| &**p == prefix) {
-            Some(slot) => slot.1 += 1,
-            None => self.0.push((prefix.into(), 1, None)),
-        }
-        format!("@{prefix}@").into()
-    }
+    typer: Typer,
 }
 
 /// The source line of `record`, as the writer reports it.
@@ -1457,4 +1537,17 @@ fn record_line(record: RecordRef<'_>, version: GedcomVersion) -> u32 {
     let mut flat = Flat::default();
     record.to_flat(&WriteCx::of(record.dataset(), version, true), &mut flat);
     flat.root().map_or(0, Node::line)
+}
+
+/// A line repair's detail (`output line n: …`) with the line `lines`
+/// later, the lines of a header written before it.
+fn shift_output_line(detail: &str, lines: u64) -> Box<str> {
+    let shifted = detail.strip_prefix("output line ").and_then(|rest| {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let n: u64 = rest.get(..digits)?.parse().ok()?;
+        Some(format!("output line {}{}", n + lines, rest.get(digits..)?))
+    });
+    shifted.map_or_else(|| detail.into(), Into::into)
 }

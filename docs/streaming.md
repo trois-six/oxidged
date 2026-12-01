@@ -3,7 +3,7 @@ type: "Feature Reference"
 title: "Streaming"
 description: "Reading and writing one record at a time in bounded memory: the stream parser, the visitor, the stream writer and its survey, and exports written record by record."
 tags: [oxidged, streaming, visitor]
-generated: { by: human:maintainer, at: 2026-11-30T16:29:45Z }
+generated: { by: human:maintainer, at: 2026-11-30T22:10:48Z }
 ---
 
 # Streaming
@@ -80,12 +80,17 @@ extension tags a 7.x header declares); its documentation lists each case.
 
 ## Surveyed: what the in-memory writer writes
 
-A first pass over the records, a `StreamSurvey`, tells the writer what
-the records to come change before it writes the header. Given the records
-of a dataset in the order `Dataset::records` yields them, twice — to the
-survey, then to the writer that `GedcomStreamWriter::surveyed` starts —
-the output is the bytes `GedcomWriter::write` writes of that dataset, and
-the report the same repairs, in the same order:
+A `StreamSurvey` tells the writer, before the first record, what the
+records to come change: their tags and identifiers, in the order the
+writer will be given them. A program that knows its records' identifiers
+(a database's) declares them, `survey.declare(tag, xref)`, and writes each
+record once; one that does not looks at each record first,
+`survey.add(record)` (its tag, its identifier and those of its pointers,
+without writing it), then writes them. Given then the records of a
+dataset in the order `Dataset::records` yields them to the writer that
+`GedcomStreamWriter::surveyed` starts, the output is the bytes
+`GedcomWriter::write` writes of that dataset, and the report the same
+repairs, in the same order:
 
 ```rust
 use oxidged::{Dataset, GedcomStreamWriter, GedcomVersion, GedcomWriter, StreamSurvey, WriterConfig};
@@ -96,11 +101,13 @@ let data = Dataset::parse(
      1 SOUR A parish register\n0 @S1@ SOUR\n1 TITL Register\n0 @R1@ REPO\n0 TRLR\n",
 );
 let config = WriterConfig { version: Some(GedcomVersion::V7_0), ..WriterConfig::default() };
-let records = || data.records().skip(1); // all but the header
 let mut survey = StreamSurvey::new(&config, &data);
-records().for_each(|r| survey.add(r));
+// The records' identifiers, in the order the records are written.
+survey.declare("INDI", Some("@I1@"));
+survey.declare("SOUR", Some("@S1@"));
+survey.declare("REPO", Some("@R1@"));
 let mut writer = GedcomStreamWriter::surveyed(Vec::new(), &data, survey)?;
-for record in records() {
+for record in data.records().skip(1) {
     writer.write_record(record)?;
 }
 let (bytes, report) = writer.finish()?;
@@ -119,42 +126,51 @@ The records need not come from one dataset: the dataset given to
 `StreamSurvey::new` and `surveyed` brings the header and the records'
 version (a dataset holding the header alone will do), and each record may
 come from a dataset of its own, a page of a database read a few records
-at a time, or a `StreamedRecord`, as long as the survey and the writer are
-given the same records in the same order (`finish` fails otherwise).
+at a time, or a `StreamedRecord`, as long as the writer is given the
+records the survey was told of, in the same order (`finish` fails
+otherwise).
 
-The survey keeps, for each identifier the records hold (theirs and their
-pointers'), the identifier and the type of the record it names: about 100
-bytes each, and no record. With it, the writer renames repeated and
-invalid identifiers, names the records without one, repairs the pointers
-to no record or to a record of another type, and points the header to the
-first submitter, all as `GedcomWriter` does; converting 5.5.1 records to
-7.x, it declares in `HEAD.SCHMA` only the extension tags of known meaning
-the records use, and names the records the conversion adds as
-`GedcomWriter` names them. Surveying a record looks at its identifiers
-and pointers; for a conversion, a record that needs converting is
-converted once more.
+The survey keeps, for each identifier, the type of the record it names:
+about 100 bytes each, and no record. With it, the writer renames repeated
+and invalid identifiers, names the records without one, repairs the
+pointers to no record or to a record of another type, and points the
+header to the first submitter, all as `GedcomWriter` does. Declared, the
+survey knows only the records' identifiers: a pointer to an identifier no
+record declared names no record, and is repaired as `GedcomWriter`
+repairs a pointer to no record; but an identifier the writer makes (a
+record's without one, a stub submitter's, a moved note's, a record's a
+conversion adds) may be that one, which `GedcomWriter` avoids. Looked at,
+the pointers' identifiers are known too.
 
 The records `GedcomWriter` places after the records of their type — the
 multimedia records of inline `OBJE` and the source records of `SOUR`
 citations in words a conversion to 7.x takes out of others, the `NOTE`
 records moved out of a 5.5.1 record over 32K — are held back until a
-record of a later type comes: in memory up to 8 MiB of them, beyond that
-in a temporary file of the system's temporary directory (with about 48
-bytes in memory for each), removed once they are written. The writer's
-memory is then that of one record, the survey's identifiers and those
-records.
+record of a later type comes. Converting 5.5.1 records to 7.x, the writer
+writes the header last, so that its `HEAD.SCHMA` declares the extension
+tags of known meaning the records used: what it writes before goes to the
+writer once `finish` wrote the header, one more sequential copy of the
+output. Records and output held back are kept in memory up to 8 MiB each,
+beyond that in a temporary file of the system's temporary directory
+(with about 48 bytes in memory for each record), removed once written.
+The writer's memory is then that of one record, the survey's identifiers
+and what is held back.
 
 What stays apart from `GedcomWriter`, the cases its documentation lists:
 a structure the 7.x repair relocates under a `HEAD.SCHMA` declaration
-(a note under a shared note) becomes a plain extension structure, the
-header being written; the notes moved out of a 5.5.1 source, repository,
-multimedia or extension record over 32K are written after the records of
-its type; a dataset whose producer's conventions are interpreted when it
-is written in 7.x is written without that interpretation; and when
-`GedcomWriter` repairs a dataset as a whole (it leaves credentials out,
-its header needs a repair, a 5.5.1 record is over 32K) and a repair takes
-out the only pointer holding an identifier, the identifiers it then
-makes may be that one, which the streaming writer leaves alone.
+(a note under a shared note) becomes a plain extension structure; the
+notes moved out of a 5.5.1 source, repository, multimedia or extension
+record over 32K are written after the records of its type; a dataset
+whose producer's conventions are interpreted when it is written in 7.x
+is written without that interpretation; converting to 7.x, the records a
+conversion adds are named after the records without an identifier and
+the records renamed, where `GedcomWriter` names them first (they differ
+when a multimedia or source record has no identifier, or an invalid one
+such as `@m1@`); and when `GedcomWriter` repairs a dataset as a whole (it
+leaves credentials out, its header needs a repair, a 5.5.1 record is over
+32K) and a repair takes out the only pointer holding an identifier, the
+identifiers it then makes may be that one, which the streaming writer
+leaves alone.
 
 ## Exports written record by record
 
@@ -175,11 +191,10 @@ let data = Dataset::parse(
     "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I1@ INDI\n1 NAME Ann /Example/\n0 TRLR\n",
 );
 let exporter = Exporter::named("generic-551").unwrap();
-let records = || data.records().skip(1);
 if let Some(mut survey) = exporter.survey(&data) {
-    records().for_each(|r| survey.add(r));
+    survey.declare("INDI", Some("@I1@"));
     let mut stream = exporter.stream(Vec::new(), &data, survey)?;
-    for record in records() {
+    for record in data.records().skip(1) {
         stream.write_record(record)?;
     }
     let (bytes, report) = stream.finish()?;
@@ -194,8 +209,11 @@ if let Some(mut survey) = exporter.survey(&data) {
 ```
 
 Each record is folded as the whole export folds it, written as the text
-the export reads back, at the same lines, and read back alone; the
-survey looks at the records so folded. The importer's limits (individuals,
+the export reads back, at the same lines, and read back alone; the folds
+of an export that streams change no tag, identifier or pointer, so that
+the survey is told the records as given (declared, or looked at). The
+export's header is written first: no export that streams converts its
+records. The importer's limits (individuals,
 depth, names, children, size) are counted as the records pass. The
 records stream for the profiles `generic-551`, `geni`, `familysearch`,
 `geneatique` and `wikitree` (5.5.1 records) and `generic-70` and

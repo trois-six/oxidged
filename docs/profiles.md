@@ -3,7 +3,7 @@ type: "Feature Reference"
 title: "Producer Profiles"
 description: "How oxidged detects the program that wrote a file, reads its conventions without loss, and exports files shaped for an importer."
 tags: [oxidged, profiles, interpretation, export]
-generated: { by: human:maintainer, at: 2026-11-30T16:32:26Z }
+generated: { by: human:maintainer, at: 2026-11-30T22:11:08Z }
 ---
 
 # Producer Profiles
@@ -137,8 +137,9 @@ importer limit the output exceeds (`limits`) and the writer's repairs.
 
 An export whose folds each change a record reading that record alone is
 also written record by record, in bounded memory, with the same bytes and
-report (`Exporter::streams`, `Exporter::survey`, `Exporter::stream`; see
-[Streaming](streaming.md)): the exports of `generic-551`, `geni`,
+report (`Exporter::streams`, `Exporter::survey`, `Exporter::stream`: the
+records' identifiers declared to the survey, then each record written
+once; see [Streaming](streaming.md)): the exports of `generic-551`, `geni`,
 `familysearch`, `geneatique` and `wikitree` for 5.5.1 records, and of
 `generic-70` and `macfamilytree` for 7.0 records, unless `omit_private`
 or `omit_media` is set. The others fold across records (persons named in

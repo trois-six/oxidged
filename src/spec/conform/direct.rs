@@ -61,6 +61,7 @@ const EXTENSION: StructId = StructId::MAX - 1;
 
 /// The record each identifier of a typed dataset names, and its type, by
 /// the identifier's id in the dataset's store.
+#[derive(Clone)]
 pub(crate) struct IdTypes<'n> {
     store: &'n Store,
     /// By id: the record type, [`EXTENSION`] or [`NO_RECORD`].
@@ -71,6 +72,7 @@ pub(crate) struct IdTypes<'n> {
 }
 
 /// The types of the records identifiers name, by id.
+#[derive(Clone)]
 enum Types<'n> {
     /// Found record by record ([`Conformer::rename`]).
     Owned(Vec<StructId>),
@@ -180,6 +182,12 @@ impl<'n> IdTypes<'n> {
             types: Types::Owned(Vec::new()),
             made: named,
         }
+    }
+
+    /// Notes that a record of type `ty` (`None`: an extension record) is
+    /// named `xref`, which the store does not have.
+    pub(crate) fn name(&mut self, xref: &str, ty: Option<StructId>) {
+        self.made.insert(xref.into(), ty);
     }
 
     /// The identifiers of `data`, whose records the pass checks one for

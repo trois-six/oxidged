@@ -15,9 +15,13 @@
 //! `write_to_string`, timed), `stream` (`GedcomStreamParser` over the
 //! file), `stream-write` (`GedcomStreamParser` into a
 //! `GedcomStreamWriter`), `stream-survey` (the file streamed twice: into a
-//! `StreamSurvey`, then into a surveyed `GedcomStreamWriter` writing
-//! GEDCOM 7.0, as the in-memory writer writes it), `tree` (the lossless
-//! `Tree`). `run` prints one
+//! `StreamSurvey` that looks at each record, then into a surveyed
+//! `GedcomStreamWriter` writing GEDCOM 7.0, as the in-memory writer writes
+//! it), `stream-declared` and `stream-declared-v7` (the file streamed once
+//! into a surveyed `GedcomStreamWriter` whose survey was told the records'
+//! identifiers, found before the clock starts, as a program that knows
+//! them declares them: in the file's version, and in GEDCOM 7.0, whose
+//! header the writer then writes last), `tree` (the lossless `Tree`). `run` prints one
 //! tab-separated line: the pipeline, the file, the median and minimum time
 //! of `iterations` runs (default 5), the throughput, the peak resident set
 //! (Linux `VmHWM`) and its ratio to the file's size.
@@ -154,6 +158,60 @@ fn stream_surveyed(path: &str) -> usize {
     n
 }
 
+/// The tag and the identifier of each record of `path` but the header, in
+/// order: what a program that knows its records declares.
+fn identifiers(path: &str) -> Vec<(String, Option<String>)> {
+    use std::io::BufRead as _;
+    let file = BufReader::new(fs::File::open(path).expect("open the file"));
+    file.lines()
+        .map_while(Result::ok)
+        .filter_map(|l| l.strip_prefix("0 ").map(str::to_string))
+        .filter_map(|rest| {
+            let mut words = rest.split_whitespace();
+            let first = words.next()?;
+            let (xref, tag) = if first.starts_with('@') {
+                (Some(first.to_string()), words.next()?)
+            } else {
+                (None, first)
+            };
+            (tag != "HEAD" && tag != "TRLR").then(|| (tag.to_string(), xref))
+        })
+        .collect()
+}
+
+/// Streams `path` once into the stream writer surveyed with the records'
+/// identifiers `ids`, in `version` (the file's when `None`).
+fn stream_declared(
+    path: &str,
+    ids: &[(String, Option<String>)],
+    version: Option<GedcomVersion>,
+) -> usize {
+    let file = BufReader::new(fs::File::open(path).expect("open the file"));
+    let mut records = GedcomStreamParser::new(file).expect("read the file");
+    let Some(head) = records.next().map(|r| r.expect("reads")) else {
+        return 0;
+    };
+    let config = WriterConfig {
+        version,
+        ..WriterConfig::default()
+    };
+    let mut survey = StreamSurvey::new(&config, head.dataset());
+    for (tag, xref) in ids {
+        survey.declare(tag, xref.as_deref());
+    }
+    let mut writer =
+        GedcomStreamWriter::surveyed(std::io::sink(), head.dataset(), survey).expect("writes");
+    let mut n = 1;
+    for record in records {
+        writer
+            .write_record(record.expect("reads").record())
+            .expect("writes");
+        n += 1;
+    }
+    writer.finish().expect("writes");
+    n
+}
+
 /// One pipeline, `iterations` times: the line `run` prints.
 fn run(pipeline: &str, path: &str, iterations: usize) -> Result<String, String> {
     let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
@@ -202,6 +260,15 @@ fn run(pipeline: &str, path: &str, iterations: usize) -> Result<String, String> 
             for _ in 0..iterations {
                 let t = Instant::now();
                 black_box(stream(path, pipeline == "stream-write"));
+                times.push(t.elapsed().as_secs_f64());
+            }
+        }
+        "stream-declared" | "stream-declared-v7" => {
+            let ids = identifiers(path);
+            let version = (pipeline == "stream-declared-v7").then_some(GedcomVersion::V7_0);
+            for _ in 0..iterations {
+                let t = Instant::now();
+                black_box(stream_declared(path, &ids, version));
                 times.push(t.elapsed().as_secs_f64());
             }
         }

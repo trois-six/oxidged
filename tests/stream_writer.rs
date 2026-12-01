@@ -567,13 +567,33 @@ fn a_version_kept_aside_is_still_the_declared_one() {
     assert_eq!(text, streamed(&data, config).0);
 }
 
+/// How a survey learns the records' identifiers.
+#[derive(Clone, Copy, Debug)]
+enum Survey {
+    /// Declared, the records written once.
+    Declared,
+    /// Looked at in a first pass over the records.
+    Looked,
+}
+
 /// `data` written by the streaming writer after a survey of its records,
 /// in the order the in-memory writer writes them.
 fn surveyed(data: &Dataset, config: &WriterConfig) -> (Vec<u8>, WriteReport) {
+    surveyed_as(data, config, Survey::Declared)
+}
+
+/// [`surveyed`], the survey made as `how` says.
+fn surveyed_as(data: &Dataset, config: &WriterConfig, how: Survey) -> (Vec<u8>, WriteReport) {
     let skip = usize::from(data.header().is_some());
     let mut survey = StreamSurvey::new(config, data);
     for r in data.records().skip(skip) {
-        survey.add(r);
+        match how {
+            Survey::Declared => {
+                let xref = r.xref().map(|id| r.store().xref(id));
+                survey.declare(r.tag(data.version()), xref);
+            }
+            Survey::Looked => survey.add(r),
+        }
     }
     let mut w = GedcomStreamWriter::surveyed(Vec::new(), data, survey).unwrap();
     for r in data.records().skip(skip) {
@@ -586,21 +606,54 @@ fn surveyed(data: &Dataset, config: &WriterConfig) -> (Vec<u8>, WriteReport) {
 /// the in-memory writer does, bytes and report; the difference shown when
 /// it does not.
 fn surveyed_alike(data: &Dataset, config: &WriterConfig, label: &str) -> Result<(), String> {
+    surveyed_alike_as(data, config, label, &[Survey::Declared, Survey::Looked])
+}
+
+/// [`surveyed_alike`], the surveys made in the ways `hows` say.
+fn surveyed_alike_as(
+    data: &Dataset,
+    config: &WriterConfig,
+    label: &str,
+    hows: &[Survey],
+) -> Result<(), String> {
     let mut bytes = Vec::new();
     let report = GedcomWriter::with_config(config.clone())
         .write(&mut bytes, data)
         .unwrap();
-    let (stream, stream_report) = surveyed(data, config);
-    if stream == bytes && stream_report == report {
-        return Ok(());
+    for &how in hows {
+        let (stream, stream_report) = surveyed_as(data, config, how);
+        if stream != bytes || stream_report != report {
+            return Err(differ(
+                label,
+                config,
+                how,
+                &bytes,
+                &stream,
+                &report,
+                &stream_report,
+            ));
+        }
     }
-    Err(format!(
-        "{label} ({config:?}):\n{}\n---\n{}\n{:?}\n---\n{:?}",
-        String::from_utf8_lossy(&bytes),
-        String::from_utf8_lossy(&stream),
+    Ok(())
+}
+
+/// The two writes of `label` that differ, shown.
+fn differ(
+    label: &str,
+    config: &WriterConfig,
+    how: Survey,
+    bytes: &[u8],
+    stream: &[u8],
+    report: &WriteReport,
+    stream_report: &WriteReport,
+) -> String {
+    format!(
+        "{label} ({how:?}, {config:?}):\n{}\n---\n{}\n{:?}\n---\n{:?}",
+        String::from_utf8_lossy(bytes),
+        String::from_utf8_lossy(stream),
         report.repairs,
         stream_report.repairs
-    ))
+    )
 }
 
 /// The configurations the surveyed writer is checked with, for `version`.
@@ -672,6 +725,12 @@ fn surveyed_streaming_writes_as_the_in_memory_writer() {
 fn surveyed_streaming_writes_fictitious_datasets_as_the_in_memory_writer() {
     use fictitious::Kind;
     let mut failures = Vec::new();
+    // Declared, the identifiers of pointers to no record are not known:
+    // an identifier the writer makes may be one (`StreamSurvey::declare`).
+    let hows = |kind| match kind {
+        Kind::Dangling => &[Survey::Looked][..],
+        Kind::Whole => &[Survey::Declared, Survey::Looked][..],
+    };
     for seed in 0..80 {
         for kind in [Kind::Dangling, Kind::Whole] {
             let text = fictitious::dataset(seed, kind);
@@ -687,7 +746,8 @@ fn surveyed_streaming_writes_fictitious_datasets_as_the_in_memory_writer() {
                 }
                 for config in configs(version) {
                     let label = format!("seed {seed} {kind:?} as {version}");
-                    failures.extend(surveyed_alike(&data, &config, &label).err());
+                    let found = surveyed_alike_as(&data, &config, &label, hows(kind));
+                    failures.extend(found.err());
                 }
             }
             if relocates {
@@ -706,7 +766,8 @@ fn surveyed_streaming_writes_fictitious_datasets_as_the_in_memory_writer() {
             ] {
                 for config in configs(version) {
                     let label = format!("seed {seed} {kind:?} 7.0 as {version}");
-                    failures.extend(surveyed_alike(&data, &config, &label).err());
+                    let found = surveyed_alike_as(&data, &config, &label, hows(kind));
+                    failures.extend(found.err());
                 }
             }
         }
@@ -829,4 +890,51 @@ fn a_surveyed_writer_does_not_relocate() {
     assert!(!stream.contains("2 TAG _NOTE "), "{stream}");
     assert!(stream.contains("1 _NOTE Under it\n"), "{stream}");
     assert!(validate_text(&stream).is_empty(), "{stream}");
+}
+
+/// A pointer to an identifier no record declared names no record: the
+/// surveyed writer repairs it as the dataset path repairs a pointer to an
+/// identifier no record has, and writes the record that holds it as it
+/// is.
+#[test]
+fn a_pointer_to_an_undeclared_identifier_names_no_record() {
+    let data = Dataset::parse(
+        "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 SUBM @U1@\n0 @U1@ SUBM\n1 NAME Ann\n\
+         0 @I1@ INDI\n1 NAME Ann /Example/\n1 FAMS @F1@\n0 @F1@ FAM\n1 HUSB @I1@\n0 TRLR\n",
+    );
+    // The dataset path, the family left out: its pointer names no record.
+    let without = Dataset::parse(
+        "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 SUBM @U1@\n0 @U1@ SUBM\n1 NAME Ann\n\
+         0 @I1@ INDI\n1 NAME Ann /Example/\n1 FAMS @F1@\n0 TRLR\n",
+    );
+    for version in [GedcomVersion::V5_5_1, GedcomVersion::V7_0] {
+        let config = WriterConfig {
+            version: Some(version),
+            bom: Bom::Never,
+            ..WriterConfig::default()
+        };
+        let mut survey = StreamSurvey::new(&config, &data);
+        survey.declare("SUBM", Some("@U1@"));
+        survey.declare("INDI", Some("@I1@"));
+        survey.declare("FAM", None);
+        let mut w = GedcomStreamWriter::surveyed(Vec::new(), &data, survey).unwrap();
+        for r in data.records().skip(1) {
+            w.write_record(r).unwrap();
+        }
+        let (bytes, report) = w.finish().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let (person, _) = GedcomWriter::with_config(config)
+            .write_to_string_with_report(&without)
+            .unwrap();
+        // The person as the dataset path writes it without the family.
+        let at = person.find("0 @I1@ INDI").unwrap();
+        let end = person.find("0 TRLR").unwrap();
+        assert!(text.contains(&person[at..end]), "{text}\n---\n{person}");
+        assert!(!text.contains("1 FAMS @F1@\n"), "{text}");
+        assert!(text.contains("0 @F1@ FAM\n1 HUSB @I1@\n"), "{text}");
+        assert!(
+            report.repairs.iter().any(|r| r.kind == RepairKind::Pointer),
+            "{report:?}"
+        );
+    }
 }

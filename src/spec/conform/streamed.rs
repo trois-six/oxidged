@@ -65,6 +65,7 @@ pub(crate) struct Streamed {
 
 /// What a survey of the records tells the pass before the first record
 /// ([`crate::StreamSurvey`]).
+#[derive(Clone)]
 pub(crate) struct Known {
     /// The record each identifier written names, and its type.
     pub(crate) ids: Rc<IdTypes<'static>>,
@@ -139,6 +140,19 @@ impl Streamed {
         this.aliases = Aliases::of(Some(&*head), c.schema);
         this.repairs = c.repairs;
         this
+    }
+
+    /// What the survey told, to look at the header again.
+    pub(crate) fn known(&self) -> Option<Known> {
+        self.known.clone()
+    }
+
+    /// Notes that a record of type `ty` is named `xref` (a record a
+    /// conversion adds, which the survey could not tell).
+    pub(crate) fn name(&mut self, xref: &str, ty: Option<StructId>) {
+        if let Some(known) = &mut self.known {
+            Rc::make_mut(&mut known.ids).name(xref, ty);
+        }
     }
 
     /// A conformance pass for one record.

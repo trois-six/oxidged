@@ -1114,25 +1114,20 @@ impl Exporter {
     /// ([`Exporter::stream`]): `None` when its records do not stream
     /// ([`Exporter::streams`]) or `front` has no header, the export then
     /// written by [`Exporter::write`]. Each record the dataset has but the
-    /// header is then given to [`StreamSurvey::add`], in the order of
-    /// [`Dataset::records`]; surveying a record folds it as the export
-    /// does.
+    /// header is then declared ([`StreamSurvey::declare`]: its tag and
+    /// identifier) or looked at ([`StreamSurvey::add`]), in the order of
+    /// [`Dataset::records`]: the folds of an export that streams change no
+    /// record's tag, identifier or pointer.
     #[must_use]
     pub fn survey(&self, front: &Dataset) -> Option<StreamSurvey> {
         if !self.streams(front.version()) || front.header().is_none() {
             return None;
         }
-        let (mut folder, typed) = super::export_stream::Folder::new(self.clone(), front, false);
-        let config = self.writer().config().clone();
-        Some(StreamSurvey::refolding(
-            &config,
-            &typed,
-            Box::new(move |record| folder.fold(record)),
-        ))
+        Some(StreamSurvey::new(self.writer().config(), front))
     }
 
     /// Starts writing for the importer to `writer` the records `survey`
-    /// looked at ([`Exporter::survey`], given the same `front`): writes
+    /// was told of ([`Exporter::survey`], given the same `front`): writes
     /// the header of `front`, folded. The records follow, given to
     /// [`ExportStream::write_record`] in the order the survey was given
     /// them; [`ExportStream::finish`] writes the trailer. The bytes and
@@ -1144,7 +1139,8 @@ impl Exporter {
     ///
     /// As [`Exporter::write`]; [`WriteError::Io`] of the kind
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) when `survey` is not
-    /// one this exporter made for `front`.
+    /// one for this exporter's configuration, or the records of `front` do
+    /// not stream.
     pub fn stream<W: io::Write>(
         &self,
         writer: W,
@@ -1165,7 +1161,6 @@ impl Exporter {
     fn survey_fits(&self, front: &Dataset, survey: &StreamSurvey) -> bool {
         self.streams(front.version())
             && front.header().is_some()
-            && survey.refolds()
             && survey.config() == self.writer().config()
     }
 
